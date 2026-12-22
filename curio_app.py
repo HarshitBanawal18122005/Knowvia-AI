@@ -34,7 +34,7 @@ st.set_page_config(page_title="Knowvia", layout="wide")
 # ==========================================================================
 # BACKEND  (real Wikipedia search + answer pipeline - see backend.py)
 # ==========================================================================
-from backend import (CONVERSATIONAL_REPLIES, DatabaseProblem, check_configuration, find_articles,  # noqa: E402
+from backend import (CONVERSATIONAL_REPLIES, DatabaseProblem, check_configuration, check_markers, find_articles,  # noqa: E402
                      get_json, read_articles, research, small_talk_reply, stream_answer)
 
 
@@ -117,6 +117,8 @@ html, body, .stApp, [data-testid="stAppViewContainer"], [data-testid="stMain"]{ 
 [data-testid="stChatInputSubmitButton"] *{ color:#000 !important; }
 [data-testid="stChatInputSubmitButton"]:disabled{ background:#333 !important; }
 [data-testid="stChatInputSubmitButton"]:disabled *{ color:#8a8a8a !important; }
+
+[data-testid="stHeaderActionElements"]{ display:none; }        /* link icon next to headings */
 
 /* Deep research switch: grey when off, white when on */
 .st-key-deep_switch label:has(input:checked) > div:first-of-type{ background:var(--text) !important; }
@@ -649,8 +651,18 @@ def question_box(placeholder: str) -> str:
     return field.chat_input(placeholder)
 
 
+def without_outer_quotes(text: str) -> str:
+    """Remove quotation marks that were pasted along with a question, but keep the ones inside it."""
+    text = text.strip()
+    marks = [i for i, letter in enumerate(text) if letter in '"“”']
+    if marks in ([0], [len(text) - 1], [0, len(text) - 1]):
+        text = text.strip('"“” ') or text
+    return text
+
+
 def ask(text: str):
     """Add the question to the chat and reload; the answer is generated at the end of the next run."""
+    text = without_outer_quotes(text)
     st.session_state.messages.append(dict(role="user", content=text, deep=st.session_state.deep))
     st.session_state.pending = text
     st.session_state.scroll_to_last = True
@@ -715,7 +727,7 @@ def write_answer(question: str, history: list, message: dict, box, deep: bool = 
             if time.monotonic() - shown_at > 0.08:
                 show(re.sub(r"\s*\[[^\]]*$", "", message["content"]), note)      # hide a half-written [Source 1
                 shown_at = time.monotonic()
-        message.update(content=message["content"].strip(), kind="answer")
+        message.update(content=check_markers(message["content"].strip(), articles), kind="answer")
     except Exception as error:
         print(f"[Knowvia] answer failed: {type(error).__name__}: {error}", file=sys.stderr)
         if not message["content"].strip():

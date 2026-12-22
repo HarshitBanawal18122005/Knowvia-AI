@@ -10,12 +10,14 @@ no article fits, Knowvia says that the answer comes from the AI's own knowledge.
 
 1. The AI turns your question into a short search query. It fixes typos and uses the chat to understand follow-ups.
 2. SQLite full-text search (FTS5) finds matching articles in the local database.
-3. The results are ranked, so the main article comes before lists and side topics.
+3. The results are ranked, so the main article comes before lists and side topics. If no article has the topic as its
+   title, Wikipedia's own search is used too, and the AI drops results that don't fit.
 4. The full text of the best three articles is read from Wikipedia, and the parts that fit the question are picked.
 5. The AI writes the answer from those parts, and you see it as it is written.
+6. Every source marker is compared with its article. Wrong numbers are corrected, and unsupported ones are removed.
 
 **Deep research** is for bigger questions. It splits the question into smaller ones, searches each of them, checks what
-is still missing, searches again, and writes a longer answer from up to 12 articles. Turn it on below the question box.
+is still missing, searches again, and writes a longer answer from up to 8 articles. Turn it on below the question box.
 
 ## Setup
 
@@ -81,5 +83,5 @@ This runs 19 searches, such as "world war 2" and "Who is Beyoncé?", and checks 
 
 ## Credits
 
-The first version of the search and the answer prompt came from a friend's project. Article text comes from
+The first versions of the search and the answer prompt came from a friend's project. Article text comes from
 [Wikipedia](https://www.wikipedia.org) and is available under CC BY-SA 4.0.
