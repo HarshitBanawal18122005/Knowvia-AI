@@ -14,6 +14,9 @@ no article fits, Knowvia says that the answer comes from the AI's own knowledge.
 4. The full text of the best three articles is read from Wikipedia, and the parts that fit the question are picked.
 5. The AI writes the answer from those parts, and you see it as it is written.
 
+**Deep research** is for bigger questions. It splits the question into smaller ones, searches each of them, checks what
+is still missing, searches again, and writes a longer answer from up to 12 articles. Turn it on below the question box.
+
 ## Setup
 
 You need Python 3.11 or newer and an API key from [build.nvidia.com](https://build.nvidia.com). The finished database

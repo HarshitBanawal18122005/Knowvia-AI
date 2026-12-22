@@ -9,6 +9,8 @@ The page (curio_app.py) answers a question in these steps:
     read_articles()         reads the full articles on Wikipedia and picks the parts that fit
     stream_answer()         lets the AI write the answer, piece by piece
 
+For Deep research, research() takes the place of find_articles() and read_articles().
+
 The first version of the search and the answer prompt came from a friend's project (app.py).
 The search was rewritten in December 2026; the answer prompt is still based on theirs.
 
@@ -575,29 +577,140 @@ def pick_passages(text: str, question: str, room: int) -> str:
     return "\n".join(lines)[:room]
 
 
-def read_articles(question: str, articles: list) -> list:
-    """Add "text" to each article: the fitting parts of the full article, or its introduction."""
+def read_articles(question: str, articles: list, how_many: int = ARTICLES_TO_READ, room=(6000, 3000)) -> list:
+    """Add "text" to each article: the fitting parts of the full article, or its introduction.
+    `room` is the number of characters for the first article and for each of the others.
+    An article can bring its own question as "wanted"."""
     def read(job):
         position, article = job
         text = ""
-        if position < ARTICLES_TO_READ:
+        if position < how_many:
             try:
                 address = urlparse(article["url"])
                 if (address.hostname or "").endswith(".wikipedia.org") and address.path.startswith("/wiki/"):
                     full = _full_text(address.hostname, unquote(address.path[len("/wiki/"):]))
-                    text = pick_passages(full, question, 6000 if position == 0 else 3000)
+                    text = pick_passages(full, article.get("wanted") or question, room[0] if position == 0 else room[1])
             except Exception as error:         # offline, slow or missing: the introduction is still there
                 print(f"[Knowvia] could not read the full article {article['title']!r}: {type(error).__name__}", file=sys.stderr)
         return {**article, "text": text or article["abstract"][:1400]}
 
-    with ThreadPoolExecutor(max_workers=ARTICLES_TO_READ) as pool:
+    with ThreadPoolExecutor(max_workers=6) as pool:
         return list(pool.map(read, enumerate(articles)))
+
+
+# ==========================================================================
+# DEEP RESEARCH
+#
+#   1. The AI splits the question into a few smaller ones.
+#   2. Each one is searched, and its articles are read in full.
+#   3. The AI looks at what was found and names what is still missing; that is searched too.
+#   4. stream_answer(..., deep=True) writes one longer answer from everything.
+# ==========================================================================
+
+MAX_PARTS = 5             # smaller questions in the plan
+MAX_EXTRA_PARTS = 3       # added after looking for gaps
+MAX_RESEARCH_SOURCES = 12
+
+
+def _ask_for_lines(prompt: str) -> list:
+    """Ask the AI for short lines and return them without bullets and numbers."""
+    response = get_ai_client().chat.completions.create(
+        model=MODEL,
+        messages=[{"role": "user", "content": prompt}],
+        max_tokens=700,
+        temperature=0,
+        extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+    )
+    text = response.choices[0].message.content or ""
+    lines = (re.sub(r"^\s*(?:[-*•]|\(?\d{1,2}[.)])\s*", "", line).strip(" `*") for line in text.split("\n"))
+    return [line for line in lines if line]
+
+
+def _read_plan(lines: list, limit: int, known=()) -> list:
+    """Lines like "What caused it? | Causes of World War I" as [{"part": ..., "query": ...}]."""
+    plan, seen = [], {k.casefold() for k in known}
+    for line in lines:
+        part, divider, query = line.partition("|")
+        part, query = part.strip(' "\'*`'), query.strip(' "\'*`.')
+        if not divider or not query or len(query) > 100 or len(part) > 200 or query.casefold() in seen:
+            continue
+        seen.add(query.casefold())
+        plan.append({"part": part or query, "query": query})
+    return plan[:limit]
+
+
+_PLAN_FORMAT = (
+    "Write one line for each, exactly like this:\n"
+    "smaller question | search query\n"
+    "The search query is a short Wikipedia-style topic in English, like the title of an article: the name of one person, "
+    "event, thing or idea, or something like \"History of X\". Write nothing else."
+)
+
+
+def plan_research(question: str, history=None) -> list:
+    """The smaller questions that together answer the big one. Falls back to the question itself."""
+    talk = [f"{m['role']}: {m['content'][:500]}" for m in _clean_history(history)[-4:]]
+    conversation = "\n".join(talk) or "(none)"
+    try:
+        plan = _read_plan(_ask_for_lines(
+            f"A reader wants a thorough answer to a question. Split it into 3 to {MAX_PARTS} smaller questions that together "
+            "cover it: the main subject first, then for example its background, how it works, causes, effects, different sides "
+            "or comparisons, whatever fits. Fix typos. If the question refers to the conversation, resolve that; "
+            f"if it starts a new subject, ignore the conversation.\n{_PLAN_FORMAT}\n\n"
+            f"Conversation so far:\n{conversation}\n\nQuestion: {question}"), MAX_PARTS)
+    except Exception as error:
+        print(f"[Knowvia] research plan failed, using the question as it is: {type(error).__name__}", file=sys.stderr)
+        plan = []
+    return plan or [{"part": question, "query": rewrite_search_query(question, history)}]
+
+
+def _find_gaps(question: str, plan: list, articles: list) -> list:
+    """More searches for what the articles found so far don't cover. An empty list means enough was found."""
+    found = "\n".join(f"- {a['title']}: {' '.join(a['text'].split())[:350]}" for a in articles) or "(nothing)"
+    asked = "\n".join(f"- {p['part']} (searched: {p['query']})" for p in plan)
+    try:
+        lines = _ask_for_lines(
+            "You are checking research before the answer is written.\n\n"
+            f"Question: {question}\n\nSearched so far:\n{asked}\n\nArticles found, with how each one starts:\n{found}\n\n"
+            f"Which important parts of the question do these articles not cover? Name at most {MAX_EXTRA_PARTS} new searches, "
+            f"different from the ones above. If the articles are enough, write only: NONE\n{_PLAN_FORMAT}")
+    except Exception as error:
+        print(f"[Knowvia] looking for gaps failed, going on without: {type(error).__name__}", file=sys.stderr)
+        return []
+    return _read_plan(lines, MAX_EXTRA_PARTS, known=[p["query"] for p in plan])
+
+
+def research(question: str, history=None):
+    """Do the research for a big question. Yields (what is happening, plan, articles) after every step;
+    the last one has the full plan and all articles, ready for stream_answer()."""
+    articles, known = [], set()
+    yield "Planning the research", [], articles
+    plan = plan_research(question, history)
+    parts, room_for = plan, MAX_RESEARCH_SOURCES - MAX_EXTRA_PARTS      # leaves space for what is missing
+
+    for second_round in (False, True):
+        if second_round:
+            yield "Checking what is missing", plan, articles
+            parts, room_for = _find_gaps(question, plan, articles), MAX_RESEARCH_SOURCES
+            plan = plan + parts
+        new = []
+        for part in parts:
+            yield f"Searching: {part['query']}", plan, articles
+            for article in search_wikipedia(part["query"], limit=2):
+                if article["url"] not in known and len(known) < room_for:
+                    known.add(article["url"])
+                    new.append({**article, "wanted": f"{part['part']} {part['query']}"})
+        if new:
+            yield f"Reading {len(new)} article" + ("s" if len(new) > 1 else ""), plan, articles
+            articles = articles + read_articles(question, new, how_many=len(new), room=(2600, 2600))
+    yield "Writing the answer", plan, articles
 
 
 # ---------------- AI ANSWER GENERATION ----------------
 
-def stream_answer(question, articles, history=None):
-    """Yield the answer in small pieces. `articles` comes from read_articles(); `history` is the chat so far."""
+def stream_answer(question, articles, history=None, deep=False, plan=()):
+    """Yield the answer in small pieces. `articles` comes from read_articles(); `history` is the chat so far.
+    deep=True writes a longer, structured answer that covers every part of `plan`."""
     history = _clean_history(history)
     source_blocks = []
 
@@ -648,11 +761,24 @@ def stream_answer(question, articles, history=None):
 
     messages.extend(history[-6:])
 
+    how_long = ""
+    if deep:
+        parts = "\n".join(f"- {p['part']}" for p in plan)
+        how_long = (
+            "The reader asked for deep research, so write a thorough answer of about 700 to 1200 words, longer than usual. "
+            "Start with a direct answer to the question in two or three sentences. Then use short sections with ## headings, "
+            "in the order that makes the subject easiest to follow. Connect facts from different articles, explain causes and "
+            "consequences, and point out where the articles disagree. Use a table only when it compares things. "
+            "If something important is missing from the excerpts, say so in one sentence at the end. "
+            f"Cover these parts:\n{parts}\n\n"
+        )
+
     messages.append({
         "role": "user",
         "content": (
             f"WIKIPEDIA EXCERPTS:\n{context}\n\n"
             f"QUESTION:\n{question}\n\n"
+            f"{how_long}"
             "Answer in English, clearly and on topic. Explain it in your own words and in short paragraphs instead of copying the "
             "excerpts. Mark each sentence that comes from an excerpt with its label, for example [Source 1]."
         ),
@@ -661,7 +787,7 @@ def stream_answer(question, articles, history=None):
     stream = get_ai_client().chat.completions.create(
         model=MODEL,
         messages=messages,
-        max_tokens=3000,
+        max_tokens=6000 if deep else 3000,
         temperature=0.25,
         extra_body={"chat_template_kwargs": {"enable_thinking": False}},
         stream=True,

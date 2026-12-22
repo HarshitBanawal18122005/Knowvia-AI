@@ -4,8 +4,9 @@ Knowvia: ask questions, get answers from Wikipedia (Streamlit).
 Run:  python3 -m streamlit run curio_app.py
 
 The search and the AI live in backend.py. This file only shows the page and keeps the chats.
-A saved answer has: role, content, kind ("answer", "stopped" or "error") and
-sources (a list of dicts with title, url and excerpt).
+A saved question has: role, content and deep (True for Deep research).
+A saved answer has: role, content, kind ("answer", "stopped" or "error"), sources (a list of dicts with
+title, url and excerpt) and, after Deep research, searches (what was searched for).
 Setup (API key, database location) is described in README.md.
 
 Saved chats are written to curio_chats.json next to this file, so they survive an app restart.
@@ -35,7 +36,7 @@ st.set_page_config(page_title="Knowvia", layout="wide")
 # BACKEND  (real Wikipedia search + answer pipeline - see backend.py)
 # ==========================================================================
 from backend import (CONVERSATIONAL_REPLIES, DatabaseProblem, check_configuration, find_articles,  # noqa: E402
-                     read_articles, small_talk_reply, stream_answer)
+                     read_articles, research, small_talk_reply, stream_answer)
 
 
 # ==========================================================================
@@ -117,6 +118,11 @@ html, body, .stApp, [data-testid="stAppViewContainer"], [data-testid="stMain"]{ 
 [data-testid="stChatInputSubmitButton"] *{ color:#000 !important; }
 [data-testid="stChatInputSubmitButton"]:disabled{ background:#333 !important; }
 [data-testid="stChatInputSubmitButton"]:disabled *{ color:#8a8a8a !important; }
+
+/* Deep research switch: grey when off, white when on */
+.st-key-deep_switch label:has(input:checked) > div:first-of-type{ background:var(--text) !important; }
+.st-key-deep_switch label:has(input:checked) > div:first-of-type > div{ background:#000 !important; }
+.st-key-deep_switch label p span{ color:var(--muted) !important; }
 
 /* Conversation */
 [data-testid="stChatMessage"]{ background:transparent !important; border:0; padding:0; gap:0; }
@@ -642,9 +648,18 @@ def render_suggestions():
             ask(f"Tell me about {featured['title']}.")
 
 
+def question_box(placeholder: str) -> str:
+    """The question field with the Deep research switch below it. Returns the question when one was sent."""
+    field = st.container()                                  # the switch is read first, so its state is never lost
+    if "deep_switch" not in st.session_state:
+        st.session_state.deep_switch = st.session_state.deep
+    st.session_state.deep = st.toggle("Deep research :gray[takes longer, reads more articles]", key="deep_switch")
+    return field.chat_input(placeholder)
+
+
 def ask(text: str):
     """Add the question to the chat and reload; the answer is generated at the end of the next run."""
-    st.session_state.messages.append(dict(role="user", content=text))
+    st.session_state.messages.append(dict(role="user", content=text, deep=st.session_state.deep))
     st.session_state.pending = text
     st.session_state.scroll_to_last = True
     st.rerun()
@@ -665,12 +680,33 @@ NO_ARTICLE_NOTE = ("No matching Wikipedia article was found. This answer is from
                    "so check it before you rely on it.")
 
 
-def write_answer(question: str, history: list, message: dict, box):
+def gather_articles(question: str, history: list, _message: dict, show) -> tuple:
+    """Find and read the articles for a normal question. Returns (articles, plan)."""
+    show(note="Searching Wikipedia…")
+    articles = find_articles(question, history)
+    if articles:
+        show(note="Reading the article…" if len(articles) == 1 else "Reading the articles…")
+        articles = read_articles(f"{question} {articles[0]['query']}", articles)
+    show(note="Writing the answer…")
+    return articles, []
+
+
+def gather_deep(question: str, history: list, message: dict, show) -> tuple:
+    """Do the Deep research for a question and show each step. Returns (articles, plan)."""
+    done, articles, plan = [], [], []
+    for step, plan, articles in research(question, history):
+        show(note="\n".join(done + [step + "…"]))
+        done.append(step)
+        message["searches"] = [part["query"] for part in plan]
+    return articles, plan
+
+
+def write_answer(question: str, history: list, message: dict, box, deep: bool = False):
     """Find articles, read them and show the answer while it is being written.
     `message` is already part of the chat and is filled in along the way, so nothing is lost when
     the reader clicks something else halfway: it then stays marked as "stopped"."""
     def show(text="", note=""):
-        note_html = f'<div class="kv-note">{html.escape(note)}</div>\n\n' if note else ""
+        note_html = f'<div class="kv-note">{html.escape(note).replace(chr(10), "<br>")}</div>\n\n' if note else ""
         box.markdown(note_html + format_answer_html(text, len(message["sources"])), unsafe_allow_html=True)
 
     try:
@@ -678,15 +714,10 @@ def write_answer(question: str, history: list, message: dict, box):
         if reply:
             message.update(content=reply, kind="answer")
             return
-        show(note="Searching Wikipedia…")
-        articles = find_articles(question, history)
+        articles, plan = (gather_deep if deep else gather_articles)(question, history, message, show)
         message["sources"] = [dict(title=a["title"], url=a["url"], excerpt=a["abstract"]) for a in articles]
-        if articles:
-            show(note="Reading the article…" if len(articles) == 1 else "Reading the articles…")
-            articles = read_articles(f"{question} {articles[0]['query']}", articles)
-        show(note="Writing the answer…")
         note, shown_at = "" if articles else NO_ARTICLE_NOTE, 0.0
-        for piece in stream_answer(question, articles, history):
+        for piece in stream_answer(question, articles, history, deep=deep, plan=plan):
             message["content"] += piece
             if time.monotonic() - shown_at > 0.08:
                 show(re.sub(r"\s*\[[^\]]*$", "", message["content"]), note)      # hide a half-written [Source 1
@@ -704,6 +735,7 @@ _STATE_DEFAULTS = {
     "pending": None,
     "chat_id": None,          # filled below
     "saved_count": 0,         # how many messages of the open chat are already on disk
+    "deep": False,            # Deep research on or off for the next question
     "changed": False,         # True when an old message was replaced (Try again)
     "article_open": False,
     "article_full": False,
@@ -742,7 +774,7 @@ with st.sidebar:
 if not has_messages:
     with st.container(key="home"):
         render_home()
-        typed = st.container().chat_input("Ask a question")
+        typed = question_box("Ask a question")
         if typed:
             ask(typed)
         render_suggestions()
@@ -778,6 +810,8 @@ with chat_col:
                     render_sources(sources, idx, "Related articles")
                 else:
                     render_sources(sources, idx, only=cited)
+                if m.get("searches") and m.get("kind") != "stopped":
+                    render_note("Searched for: " + ", ".join(m["searches"]))
                 prev = st.session_state.messages[idx - 1] if idx > 0 else {}
                 if sources and m.get("kind") != "stopped":
                     render_save_answer(prev.get("content", "Answer") if prev.get("role") == "user" else "Answer",
@@ -833,7 +867,7 @@ if reader_col is not None:
         st.link_button("Open on Wikipedia", article_url, use_container_width=True)
 
 with st.container(key="askbar"):
-    typed = st.chat_input("Ask a follow-up")
+    typed = question_box("Ask a follow-up")
 if typed:
     ask(typed)
 
@@ -846,11 +880,12 @@ if question:
     # question can sit at the top of the window.
     st.markdown('<style>.st-key-home [data-stale="true"]{display:none !important} '
                 '.st-key-answerbox{min-height:calc(100vh - 15rem)}</style>', unsafe_allow_html=True)
-    history = list(st.session_state.messages[:-1])       # what came before the question: needed for follow-ups
+    history_and_question = list(st.session_state.messages)
+    history = history_and_question[:-1]                  # what came before the question: needed for follow-ups
     answer = dict(role="assistant", content="", sources=[], kind="stopped")
     st.session_state.messages.append(answer)
     save_current_chat()
     st.session_state.changed = True         # from here on the answer grows, so an interruption must save it again
-    write_answer(question, history, answer, answer_box)
+    write_answer(question, history, answer, answer_box, deep=bool(history_and_question[-1].get("deep")))
     save_current_chat()
     st.rerun()
