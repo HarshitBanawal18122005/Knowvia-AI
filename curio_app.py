@@ -25,7 +25,6 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote, unquote, urlencode, urlparse
-from urllib.request import Request, urlopen
 
 import streamlit as st
 import streamlit.components.v1 as components
@@ -36,7 +35,7 @@ st.set_page_config(page_title="Knowvia", layout="wide")
 # BACKEND  (real Wikipedia search + answer pipeline - see backend.py)
 # ==========================================================================
 from backend import (CONVERSATIONAL_REPLIES, DatabaseProblem, check_configuration, find_articles,  # noqa: E402
-                     read_articles, research, small_talk_reply, stream_answer)
+                     get_json, read_articles, research, small_talk_reply, stream_answer)
 
 
 # ==========================================================================
@@ -281,7 +280,6 @@ def render_save_answer(question: str, answer: str, sources, uid: int = 0):
 # Article reader (fetches the cited Wikipedia page for the side panel)
 # This is frontend-only: it needs just the source URL, not the database.
 # --------------------------------------------------------------------------
-WIKI_USER_AGENT = "Knowvia/1.0 (Streamlit research workspace)"
 ARTICLE_ERROR_TEXT = ("This article couldn't be loaded here. "
                       "Use the button below to open it on Wikipedia.")
 
@@ -298,12 +296,6 @@ def _wikipedia_title_from_url(url: str):
     return host, title
 
 
-def _wiki_get_json(url: str, timeout: int = 8) -> dict:
-    request = Request(url, headers={"User-Agent": WIKI_USER_AGENT, "Accept": "application/json"})
-    with urlopen(request, timeout=timeout) as response:
-        return json.loads(response.read().decode("utf-8"))
-
-
 def _safe_image(url) -> str:
     """Only allow images served by Wikimedia."""
     url = str(url or "")
@@ -314,7 +306,7 @@ def _safe_image(url) -> str:
 def _fetch_wikipedia_summary(host: str, title: str) -> dict:
     """Short summary + thumbnail for an article. Returns {} on any failure (cached briefly so we don't retry every rerun)."""
     try:
-        data = _wiki_get_json(f"https://{host}/api/rest_v1/page/summary/{quote(title, safe='')}?redirect=true", timeout=5)
+        data = get_json(f"https://{host}/api/rest_v1/page/summary/{quote(title, safe='')}?redirect=true", timeout=5)
         return dict(title=str(data.get("title") or title.replace("_", " ")),
                     description=str(data.get("description") or ""),
                     extract=str(data.get("extract") or ""),
@@ -335,7 +327,7 @@ def get_wikipedia_summary(url: str):
 @st.cache_data(show_spinner=False, ttl=1800)
 def _fetch_featured(day: str) -> dict:
     try:
-        tfa = _wiki_get_json(f"https://en.wikipedia.org/api/rest_v1/feed/featured/{day}", timeout=3).get("tfa") or {}
+        tfa = get_json(f"https://en.wikipedia.org/api/rest_v1/feed/featured/{day}", timeout=3).get("tfa") or {}
         return dict(title=str(tfa.get("normalizedtitle") or tfa.get("title") or "").replace("_", " "),
                     extract=str(tfa.get("extract") or ""),
                     image=_safe_image((tfa.get("thumbnail") or {}).get("source")))
@@ -359,7 +351,7 @@ FALLBACK_TOPICS = ["Coral reef", "Black hole", "Silk Road", "Aurora", "Octopus",
 
 def random_wikipedia_title() -> str:
     try:
-        title = _wiki_get_json("https://en.wikipedia.org/api/rest_v1/page/random/summary", timeout=4).get("title")
+        title = get_json("https://en.wikipedia.org/api/rest_v1/page/random/summary", timeout=4).get("title")
         if title:
             return str(title)
     except Exception:
@@ -371,7 +363,7 @@ def random_wikipedia_title() -> str:
 def _fetch_wikipedia_html(host: str, title: str) -> str:
     params = urlencode(dict(action="parse", page=title, prop="text", format="json", formatversion=2,
                             redirects=1, disableeditsection=1, disablelimitreport=1))
-    data = _wiki_get_json(f"https://{host}/w/api.php?{params}", timeout=10)
+    data = get_json(f"https://{host}/w/api.php?{params}", timeout=10)
     if "error" in data:
         raise ValueError(data["error"].get("info", "Article not found"))
     # <base> makes Wikipedia's relative links/images work inside the reader iframe and opens links in a new tab
@@ -716,6 +708,7 @@ def write_answer(question: str, history: list, message: dict, box, deep: bool = 
             return
         articles, plan = (gather_deep if deep else gather_articles)(question, history, message, show)
         message["sources"] = [dict(title=a["title"], url=a["url"], excerpt=a["abstract"]) for a in articles]
+        message["intros_only"] = bool(articles) and not any(a.get("read_in_full") for a in articles)
         note, shown_at = "" if articles else NO_ARTICLE_NOTE, 0.0
         for piece in stream_answer(question, articles, history, deep=deep, plan=plan):
             message["content"] += piece
@@ -810,6 +803,8 @@ with chat_col:
                     render_sources(sources, idx, "Related articles")
                 else:
                     render_sources(sources, idx, only=cited)
+                if m.get("intros_only") and m.get("kind") != "stopped":
+                    render_note("The full articles couldn’t be opened, so this answer only uses their introductions.")
                 if m.get("searches") and m.get("kind") != "stopped":
                     render_note("Searched for: " + ", ".join(m["searches"]))
                 prev = st.session_state.messages[idx - 1] if idx > 0 else {}

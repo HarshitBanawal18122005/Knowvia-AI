@@ -21,6 +21,7 @@ import math
 import os
 import re
 import sqlite3
+import ssl
 import sys
 import time
 import unicodedata
@@ -28,8 +29,9 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from functools import lru_cache
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 from urllib.parse import unquote, urlencode, urlparse
-from urllib.request import Request, urlopen
+from urllib.request import HTTPSHandler, ProxyHandler, Request, build_opener
 
 import streamlit as st
 from dotenv import load_dotenv
@@ -291,12 +293,16 @@ def _score(q: Question, title: str, abstract: str) -> dict:
         exact = base = ()                               # C++ is not an exact match for "C"
     in_title, in_text = q.covered(title_words), q.covered(all_words)
 
+    if exact in q.topics and exact not in q.short_forms:
+        in_title = in_text = 1.0                        # also when it's written differently: AI, artificial intelligence
     score = 50 * in_title + 25 * in_text
     is_topic = False
     if exact in q.short_forms:
         score, is_topic = score + 40, True
     elif exact in q.topics:
         score, is_topic = score + 100, True
+    elif base in q.short_forms:
+        score, is_topic = score + 15, True
     elif base in q.topics:
         score, is_topic = score + 55, True
     else:
@@ -321,7 +327,21 @@ def _score(q: Question, title: str, abstract: str) -> dict:
     score += 8 * min(len(abstract), 1200) / 1200        # main articles have fuller introductions
     if len(title) > 1 and title.lower() in q.text.lower():
         score += 6                                      # C++ and not C#
+    if _without_brackets(title).lower() in abstract[:400].lower():
+        score += 4                                      # the usual spelling: Pokémon and not Pokemón
     return {"score": score, "is_topic": is_topic, "in_title": in_title, "in_text": in_text}
+
+
+def _other_meaning(q: Question, title: str) -> bool:
+    """True for "Photosynthesis (board game)" when the question is about photosynthesis itself.
+    False when the note in brackets fits the question ("spider man film") or is only a period ("1947-present")."""
+    note = re.search(r"\(([^)]*)\)\s*$", title)
+    if not note:
+        return False
+    words = set(split_words(note.group(1)))
+    asked = set().union(*q.groups) if q.groups else set()
+    liked = set(q.wanted_kind[0]) if q.wanted_kind else set()
+    return not (words & (asked | liked)) and not all(w.isdigit() or w == "present" for w in words)
 
 
 def _quote(words) -> str:
@@ -412,8 +432,20 @@ def _find_articles(q: Question, limit: int, english_only: bool) -> list:
     good = [r for r in ranked if r["is_topic"] or (r["in_title"] > 0 and r["in_text"] >= 0.75)]
     if not good:
         good = [r for r in ranked if r["in_title"] > 0 and r["in_text"] >= 0.5][:3]
-    # When the main article was found, side articles that only share a word with it are left out.
-    share = 0.5 if good and good[0]["is_topic"] else 0.35
+    # When a subject has its own article, leave out duplicates of it (Telephone, Téléphone) and other things
+    # with the same name (Telephone the song). When the main article was found, side articles that only share
+    # a word with it are left out as well.
+    own_article, kept = set(), []
+    for r in good:
+        name = tuple(split_words(r["title"]))
+        if r["is_topic"] and name not in own_article and not re.search(r"[(+#]", r["title"]):
+            own_article.add(name)
+        elif name in own_article:
+            continue
+        kept.append(r)
+    good = [r for r in kept if not (tuple(split_words(_without_brackets(r["title"]))) in own_article
+                                    and _other_meaning(q, r["title"]))]
+    share = 0.55 if good and good[0]["is_topic"] else 0.35
     good = [r for r in good if r["score"] >= share * good[0]["score"]][:limit]
     # "Photosynthesis and respiration": make sure each subject has an article, not only the first one.
     for group, weight in zip(q.groups, q.weights):
@@ -503,14 +535,55 @@ SKIPPED_SECTIONS = {"see also", "references", "external links", "further reading
                     "citations", "sources", "footnotes", "notes and references", "explanatory notes"}
 
 
+def _connections() -> list:
+    """Different ways to open a web page, best first. On some Windows computers Python doesn't know the certificates
+    that Wikipedia uses, or a leftover VPN proxy is in the way, while the same page opens fine in a browser."""
+    ways = []
+    try:
+        import certifi                                  # the certificate list that comes with the requests package
+        ways.append(HTTPSHandler(context=ssl.create_default_context(cafile=certifi.where())))
+    except (ImportError, OSError):
+        pass
+    try:
+        import truststore                               # lets Windows or macOS check the certificate itself
+        ways.append(HTTPSHandler(context=truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)))
+    except (ImportError, OSError):
+        pass
+    ways.append(HTTPSHandler(context=ssl.create_default_context()))
+    return [build_opener(way) for way in ways] + [build_opener(ProxyHandler({}), way) for way in ways[:2]]
+
+
+_working_connection = []         # the way that worked last time is tried first
+
+
+def get_json(url: str, timeout: int = READING_TIMEOUT) -> dict:
+    """Read JSON from Wikipedia. Certificates are always checked."""
+    request = Request(url, headers={"User-Agent": WIKI_USER_AGENT, "Accept": "application/json"})
+    problems = []
+    for connection in _working_connection[:1] + _connections():
+        try:
+            with connection.open(request, timeout=timeout) as response:
+                data = json.loads(response.read().decode("utf-8"))
+            _working_connection[:] = [connection]
+            return data
+        except HTTPError:
+            raise                                       # Wikipedia answered, so the connection itself is fine
+        except (URLError, OSError) as error:
+            reason = str(getattr(error, "reason", error))
+            if reason not in problems:
+                problems.append(reason)
+            if "timed out" in reason:                   # no answer at all: other ways would only take longer
+                break
+    _working_connection.clear()
+    raise ConnectionError(" / ".join(problems))
+
+
 @lru_cache(maxsize=128)
 def _full_text(host: str, title: str) -> str:
     """The whole article as plain text, with headings written like "== History ==". Raises when it can't be fetched."""
     query = urlencode({"action": "query", "prop": "extracts", "explaintext": 1, "redirects": 1,
                        "format": "json", "formatversion": 2, "titles": title})
-    request = Request(f"https://{host}/w/api.php?{query}", headers={"User-Agent": WIKI_USER_AGENT})
-    with urlopen(request, timeout=READING_TIMEOUT) as response:
-        data = json.loads(response.read().decode("utf-8"))
+    data = get_json(f"https://{host}/w/api.php?{query}")
     text = str(data["query"]["pages"][0].get("extract") or "")
     if not text:
         raise ValueError("empty article")
@@ -579,8 +652,11 @@ def pick_passages(text: str, question: str, room: int) -> str:
 
 def read_articles(question: str, articles: list, how_many: int = ARTICLES_TO_READ, room=(6000, 3000)) -> list:
     """Add "text" to each article: the fitting parts of the full article, or its introduction.
-    `room` is the number of characters for the first article and for each of the others.
+    `room` is the number of characters for the first article and for each of the others; a single article gets more.
     An article can bring its own question as "wanted"."""
+    if len(articles) == 1 and how_many == ARTICLES_TO_READ:
+        room = (9000, 0)
+
     def read(job):
         position, article = job
         text = ""
@@ -591,8 +667,8 @@ def read_articles(question: str, articles: list, how_many: int = ARTICLES_TO_REA
                     full = _full_text(address.hostname, unquote(address.path[len("/wiki/"):]))
                     text = pick_passages(full, article.get("wanted") or question, room[0] if position == 0 else room[1])
             except Exception as error:         # offline, slow or missing: the introduction is still there
-                print(f"[Knowvia] could not read the full article {article['title']!r}: {type(error).__name__}", file=sys.stderr)
-        return {**article, "text": text or article["abstract"][:1400]}
+                print(f"[Knowvia] could not read the full article {article['title']!r}: {type(error).__name__}: {error}", file=sys.stderr)
+        return {**article, "text": text or article["abstract"][:1400], "read_in_full": bool(text)}
 
     with ThreadPoolExecutor(max_workers=6) as pool:
         return list(pool.map(read, enumerate(articles)))
