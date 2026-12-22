@@ -1,4 +1,11 @@
+"""Step 1 of 2: read the article titles, introductions and links out of the Wikipedia dataset.
 
+The dataset is a ZIP file with Parquet files that have the columns name, abstract and url.
+
+Run:  python build_dataset.py path/to/archive.zip
+Only English articles are kept. Add --all-languages to keep everything.
+"""
+import argparse
 import csv
 import shutil
 import zipfile
@@ -6,7 +13,6 @@ from pathlib import Path
 
 import pyarrow.parquet as pq
 
-ZIP_PATH = Path(r"C:\Users\harsh\Downloads\archive.zip")
 OUTPUT_PATH = Path("wikipedia_articles.csv")
 
 BATCH_SIZE = 5_000
@@ -15,8 +21,13 @@ PROGRESS_EVERY = 10
 
 
 def main():
-    if not ZIP_PATH.exists():
-        print(f"ERROR: ZIP file not found: {ZIP_PATH}")
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("zip_file", type=Path, help="the dataset you downloaded, for example archive.zip")
+    parser.add_argument("--all-languages", action="store_true", help="also keep articles that are not in English")
+    args = parser.parse_args()
+
+    if not args.zip_file.exists():
+        print(f"ERROR: ZIP file not found: {args.zip_file}")
         return
 
     # Never overwrite an existing output file accidentally.
@@ -29,7 +40,7 @@ def main():
     files = []
 
     try:
-        with zipfile.ZipFile(ZIP_PATH) as archive:
+        with zipfile.ZipFile(args.zip_file) as archive:
             files = sorted(
                 name for name in archive.namelist()
                 if name.endswith(".parquet")
@@ -73,11 +84,10 @@ def main():
                             columns=["name", "abstract", "url"]
                         ):
                             data = batch.to_pydict()
-                            rows = zip(
-                                data["name"],
-                                data["abstract"],
-                                data["url"]
-                            )
+                            rows = [
+                                row for row in zip(data["name"], data["abstract"], data["url"])
+                                if args.all_languages or "//en.wikipedia.org/" in (row[2] or "")
+                            ]
 
                             writer.writerows(
                                 (
@@ -88,7 +98,7 @@ def main():
                                 for title, abstract, url in rows
                             )
 
-                            total_saved += batch.num_rows
+                            total_saved += len(rows)
                             output.flush()
 
                     if file_number % PROGRESS_EVERY == 0:

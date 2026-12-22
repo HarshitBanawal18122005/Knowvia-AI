@@ -1,0 +1,6 @@
+streamlit>=1.69
+openai>=2.0
+python-dotenv>=1.0
+
+# Only needed to build the database with build_dataset.py
+pyarrow>=15

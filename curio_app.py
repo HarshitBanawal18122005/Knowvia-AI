@@ -3,20 +3,23 @@ Knowvia: ask questions, get answers from Wikipedia (Streamlit).
 
 Run:  python3 -m streamlit run curio_app.py
 
-The backend (Wikipedia search + answer generation) lives in backend.py and is imported below:
-    search_and_answer(question, history) -> dict(answer=str, sources=list[dict])
-Each source dict contains: title, url (a https://en.wikipedia.org/wiki/... link), excerpt.
+The search and the AI live in backend.py. This file only shows the page and keeps the chats.
+A saved answer has: role, content, kind ("answer", "stopped" or "error") and
+sources (a list of dicts with title, url and excerpt).
 Setup (API key, database location) is described in README.md.
 
-Saved chats are kept in st.session_state and also written to
-curio_chats.json next to this file, so they survive an app restart.
+Saved chats are written to curio_chats.json next to this file, so they survive an app restart.
+.streamlit/config.toml keeps the app on this computer only: everyone who can open the app sees the same chats.
 """
 import copy
 import html
 import json
+import os
 import random
 import re
 import sys
+import threading
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -31,7 +34,8 @@ st.set_page_config(page_title="Knowvia", layout="wide")
 # ==========================================================================
 # BACKEND  (real Wikipedia search + answer pipeline - see backend.py)
 # ==========================================================================
-from backend import check_configuration, search_and_answer  # noqa: E402
+from backend import (CONVERSATIONAL_REPLIES, DatabaseProblem, check_configuration, find_articles,  # noqa: E402
+                     read_articles, small_talk_reply, stream_answer)
 
 
 # ==========================================================================
@@ -47,8 +51,7 @@ _CSS = """
   --font:system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif; color-scheme:dark; }
 
 /* Page */
-html, body, .stApp, [data-testid="stAppViewContainer"], [data-testid="stMain"], [data-testid="stBottom"], [data-testid="stBottom"] > div,
-[data-testid="stBottomBlockContainer"]{ background:var(--bg) !important; }
+html, body, .stApp, [data-testid="stAppViewContainer"], [data-testid="stMain"]{ background:var(--bg) !important; }
 .stApp, .stApp p, .stApp li, .stApp label, .stApp h1, .stApp h2, .stApp h3, .stApp h4, .stApp td, .stApp th, .stApp button,
 .stApp input, .stApp textarea, [data-testid="stMarkdownContainer"]{ color:var(--text); font-family:var(--font) !important; letter-spacing:normal; }
 .stApp a{ color:var(--link); }
@@ -57,7 +60,12 @@ html, body, .stApp, [data-testid="stAppViewContainer"], [data-testid="stMain"], 
 [data-testid="stIconMaterial"]{ color:var(--muted); }
 .block-container{ max-width:760px; padding:4.5rem 1.5rem 2rem; }
 .block-container:has(.st-key-reader){ max-width:1240px; }
-[data-testid="stBottomBlockContainer"]{ max-width:760px; padding:.5rem 1.5rem 1.5rem; }
+/* Question box in a chat: stays at the bottom of the window. (Streamlit's own bottom bar also scrolls the page
+   along with the text while an answer is written, which makes it hard to read.) */
+.block-container:has(.st-key-askbar){ min-height:100vh; padding-bottom:0; display:flex; flex-direction:column; }
+.block-container:has(.st-key-askbar) > [data-testid="stVerticalBlock"]{ flex:1 0 auto; }
+[data-testid="stLayoutWrapper"]:has(> .st-key-askbar){ position:sticky; bottom:0; z-index:5; margin-top:auto; background:var(--bg); padding:.6rem 0 1.4rem; }
+.st-key-askbar{ max-width:712px; width:100%; margin:0 auto; }
 *{ overflow-wrap:anywhere; }
 [data-testid="stMarkdownContainer"]:has(> [class^="kv-"]){ margin-bottom:0; }
 [data-testid="stTooltipContent"], [data-testid="stTooltipContent"] *{ background:var(--hover) !important; color:var(--text) !important; }
@@ -114,16 +122,16 @@ html, body, .stApp, [data-testid="stAppViewContainer"], [data-testid="stMain"], 
 [data-testid="stChatMessage"]{ background:transparent !important; border:0; padding:0; gap:0; }
 [data-testid="stChatMessage"] > :first-child:not([data-testid="stChatMessageContent"]){ display:none; }
 [data-testid="stChatMessageContent"]{ margin:0; padding:0; }
-[data-testid="stChatMessage"] p, [data-testid="stChatMessage"] li{ font-size:1.03rem; line-height:1.7; }
-[data-testid="stChatMessage"] h1, [data-testid="stChatMessage"] h2, [data-testid="stChatMessage"] h3, [data-testid="stChatMessage"] h4{
+[data-testid="stChatMessage"] p, .st-key-answerbox p, [data-testid="stChatMessage"] li, .st-key-answerbox li{ font-size:1.03rem; line-height:1.7; }
+[data-testid="stChatMessage"] h1, .st-key-answerbox h1, [data-testid="stChatMessage"] h2, .st-key-answerbox h2, [data-testid="stChatMessage"] h3, .st-key-answerbox h3, [data-testid="stChatMessage"] h4, .st-key-answerbox h4{
   font-size:1.15rem; font-weight:600; line-height:1.35; padding:.7rem 0 .2rem; }
 .kv-q{ font-size:1.5rem; font-weight:600; line-height:1.3; white-space:pre-wrap; scroll-margin-top:4.5rem; }
 .kv-gap{ border-top:1px solid var(--line); margin:1.4rem 0 1rem; }
 .kv-cite{ font-size:.8em; color:var(--link) !important; text-decoration:none; padding:0 .15em; }
-[data-testid="stChatMessage"] code{ background:var(--raised); color:var(--text); }
-[data-testid="stChatMessage"] pre{ background:var(--raised) !important; border:1px solid var(--line); border-radius:8px; }
-[data-testid="stChatMessage"] table{ border-collapse:collapse; }
-[data-testid="stChatMessage"] td, [data-testid="stChatMessage"] th{ border:1px solid var(--line) !important; padding:.45rem .7rem; }
+[data-testid="stChatMessage"] code, .st-key-answerbox code{ background:var(--raised); color:var(--text); }
+[data-testid="stChatMessage"] pre, .st-key-answerbox pre{ background:var(--raised) !important; border:1px solid var(--line); border-radius:8px; }
+[data-testid="stChatMessage"] table, .st-key-answerbox table{ border-collapse:collapse; }
+[data-testid="stChatMessage"] td, .st-key-answerbox td, [data-testid="stChatMessage"] th, .st-key-answerbox th{ border:1px solid var(--line) !important; padding:.45rem .7rem; }
 .kv-note{ color:var(--muted) !important; font-size:1rem; line-height:1.6; }
 
 /* Sources */
@@ -173,6 +181,16 @@ _CITE_GROUP = re.compile(r"\[(\s*(?:Sources?\s*)?\d+(?:\s*,\s*(?:Sources?\s*)?\d
 _NUM = re.compile(r"\d+")
 
 
+def _merge_repeated_markers(line: str) -> str:
+    """"One [Source 1]. Two [Source 1]." -> "One. Two [Source 1]." when every sentence in between has the same marker."""
+    markers = list(_CITE_GROUP.finditer(line))
+    for current, following in reversed(list(zip(markers, markers[1:]))):
+        between = line[current.end():following.start()].lstrip(" .,;:")
+        if _NUM.findall(current.group(1)) == _NUM.findall(following.group(1)) and not re.search(r"[.!?]\s", between):
+            line = line[:current.start()].rstrip() + line[current.end():]
+    return line
+
+
 def format_answer_html(answer_text: str, n_sources: int = 0, uid: int = 0) -> str:
     """Turn "[Source 2]" into a small link to that source. Numbers that match no source are left out."""
     def repl(m):
@@ -181,7 +199,17 @@ def format_answer_html(answer_text: str, n_sources: int = 0, uid: int = 0) -> st
             return m.group(0)          # ordinary brackets such as [1945]
         return "".join(f'<a class="kv-cite" href="#kv-src-{uid}-{n}" target="_self">[{n}]</a>'
                        for n in nums if 1 <= n <= n_sources)
-    return _CITE_GROUP.sub(repl, answer_text)
+    merged = "\n".join(_merge_repeated_markers(line) for line in answer_text.split("\n"))
+    return _CITE_GROUP.sub(repl, merged)
+
+
+def cited_numbers(answer_text: str, n_sources: int) -> set:
+    """Numbers of the articles the answer points to with a marker such as [Source 2]."""
+    return {int(n) for m in _CITE_GROUP.finditer(answer_text) for n in _NUM.findall(m.group(1)) if 1 <= int(n) <= n_sources}
+
+
+def render_note(text: str):
+    st.markdown(f'<div class="kv-note">{html.escape(text)}</div>', unsafe_allow_html=True)
 
 
 def render_question(text: str, uid: int = 0):
@@ -202,13 +230,15 @@ def render_answer(answer_text: str, n_sources: int = 0, uid: int = 0):
     st.markdown(format_answer_html(answer_text, n_sources, uid), unsafe_allow_html=True)
 
 
-def render_sources(sources, uid: int = 0):
-    """Plain numbered list. Clicking a title opens the article next to the answer."""
+def render_sources(sources, uid: int = 0, heading: str = "Sources", only=None):
+    """Plain numbered list. Clicking a title opens the article next to the answer. `only`: numbers to show."""
     if not sources:
         return
-    st.markdown('<div class="kv-src-head">Sources</div>', unsafe_allow_html=True)
+    st.markdown(f'<div class="kv-src-head">{heading}</div>', unsafe_allow_html=True)
     with st.container(key=f"srcbox_{uid}"):
         for i, source in enumerate(sources, 1):
+            if only and i not in only:
+                continue
             title = str(source.get("title") or f"Source {i}")
             url = str(source.get("url") or "")
             st.markdown(f'<span id="kv-src-{uid}-{i}"></span>', unsafe_allow_html=True)
@@ -224,11 +254,14 @@ def render_sources(sources, uid: int = 0):
 
 
 def answer_markdown(question: str, answer: str, sources) -> str:
-    lines = [f"# {question}", "", answer, "", "## Sources", ""]
+    cited = cited_numbers(answer, len(sources))
+    lines = [f"# {question}", "", answer, "", "## Sources" if cited else "## Related articles", ""]
     for i, source in enumerate(sources, 1):
+        if cited and i not in cited:
+            continue
         title = str(source.get("title") or f"Source {i}")
         url = str(source.get("url") or "")
-        lines.append(f"{i}. [{title}]({url})" if url else f"{i}. {title}")
+        lines.append(f"- Source {i}: [{title}]({url})" if url else f"- Source {i}: {title}")
     return "\n".join(lines) + "\n"
 
 
@@ -405,18 +438,12 @@ def _article_css() -> str:
 # --------------------------------------------------------------------------
 # States
 # --------------------------------------------------------------------------
-def render_loading():
-    st.markdown('<div class="kv-note">Searching Wikipedia…</div>', unsafe_allow_html=True)
-
-
-def render_empty():
-    st.markdown('<div class="kv-note">Nothing useful came up. Try different or more specific words.</div>',
-                unsafe_allow_html=True)
-
-
-def render_error():
-    st.markdown('<div class="kv-note">That didn’t work: the AI service gave no answer. Ask again in a moment. '
-                'The exact error is in the terminal.</div>', unsafe_allow_html=True)
+def render_error(reason: str = ""):
+    if reason == "database":
+        render_note("The Wikipedia database couldn’t be read, so there is no answer. The exact error is in the terminal.")
+    else:
+        render_note("That didn’t work: the AI service gave no answer. Ask again in a moment. "
+                    "The exact error is in the terminal.")
 
 
 # --------------------------------------------------------------------------
@@ -426,19 +453,62 @@ CHATS_FILE = Path(__file__).with_name("curio_chats.json")
 MAX_SAVED_CHATS = 50
 
 
-def load_chats() -> list:
+@st.cache_resource
+def _chats_lock():
+    return threading.Lock()          # one lock for all browser windows
+
+
+def _read_chats_file() -> list:
+    """The chats on disk right now. A damaged file is set aside, never overwritten."""
+    if not CHATS_FILE.exists():
+        return []
     try:
         data = json.loads(CHATS_FILE.read_text(encoding="utf-8"))
-        return [c for c in data if isinstance(c, dict) and c.get("id") and c.get("messages")][:MAX_SAVED_CHATS]
-    except Exception:
+        if not isinstance(data, list):
+            raise ValueError("not a list of chats")
+    except ValueError as error:
+        aside = CHATS_FILE.with_name(f"curio_chats.backup-{datetime.now():%Y%m%d-%H%M%S}.json")
+        CHATS_FILE.replace(aside)
+        print(f"[Knowvia] saved chats were damaged ({error}); the file was kept as {aside.name}", file=sys.stderr)
         return []
+    return [c for c in data if isinstance(c, dict) and c.get("id") and c.get("messages")][:MAX_SAVED_CHATS]
 
 
-def persist_chats():
+def _write_chats_file(chats: list):
+    """Write to a second file first, then swap, so a crash can't leave half a file behind."""
+    temporary = CHATS_FILE.with_name("curio_chats.backup-writing.json")
+    temporary.write_text(json.dumps(chats, ensure_ascii=False), encoding="utf-8")
+    for attempt in range(5):
+        try:
+            os.replace(temporary, CHATS_FILE)
+            return
+        except PermissionError:       # Windows: another program has the file open for a moment
+            if attempt == 4:
+                raise
+            time.sleep(0.1)
+
+
+def load_chats() -> list:
     try:
-        CHATS_FILE.write_text(json.dumps(st.session_state.chats, ensure_ascii=False), encoding="utf-8")
-    except Exception:
-        pass          # read-only filesystem: chats still live in st.session_state for this session
+        with _chats_lock():
+            return _read_chats_file()
+    except OSError:
+        return st.session_state.get("chats", [])
+
+
+def update_chats(change):
+    """Apply one change to the chats on disk, keeping whatever other windows saved in the meantime."""
+    try:
+        with _chats_lock():
+            chats = _read_chats_file()
+            change(chats)
+            del chats[MAX_SAVED_CHATS:]
+            _write_chats_file(chats)
+    except OSError as error:          # disk full or read-only: keep the chats for this session at least
+        print(f"[Knowvia] chats could not be saved: {error}", file=sys.stderr)
+        chats = st.session_state.chats
+        change(chats)
+    st.session_state.chats = chats
 
 
 def chat_title(messages) -> str:
@@ -447,39 +517,43 @@ def chat_title(messages) -> str:
 
 
 def save_current_chat():
-    """Store/update the active conversation in the saved list (most recent first). Empty chats are not saved."""
+    """Store the open conversation (most recent first). Does nothing when it has no unsaved messages."""
     msgs = st.session_state.messages
-    if not msgs:
+    if not msgs or (len(msgs) == st.session_state.saved_count and not st.session_state.changed):
         return
-    chats, cid = st.session_state.chats, st.session_state.chat_id
-    entry = next((c for c in chats if c["id"] == cid), None)
-    if entry is None:
-        entry = dict(id=cid)
-    else:
-        chats.remove(entry)
-    entry["title"] = chat_title(msgs)
-    entry["messages"] = copy.deepcopy(msgs)
-    chats.insert(0, entry)
-    del chats[MAX_SAVED_CHATS:]
-    persist_chats()
+
+    def change(chats):
+        entry = next((c for c in chats if c["id"] == st.session_state.chat_id), None)
+        if entry is not None and len(entry["messages"]) != st.session_state.saved_count:
+            st.session_state.chat_id = uuid.uuid4().hex      # another window continued this chat: keep both versions
+        elif entry is not None:
+            chats.remove(entry)
+        chats.insert(0, dict(id=st.session_state.chat_id, title=chat_title(msgs), messages=copy.deepcopy(msgs)))
+
+    update_chats(change)
+    st.session_state.saved_count = len(msgs)
+    st.session_state.changed = False
+
+
+def _show_messages(chat_id: str, messages: list):
+    st.session_state.messages = copy.deepcopy(messages)
+    st.session_state.saved_count = len(messages)
+    st.session_state.changed = False
+    st.session_state.chat_id = chat_id
+    st.session_state.pending = None
+    st.session_state.article_open = False
 
 
 def start_new_chat():
     save_current_chat()
-    st.session_state.messages = []
-    st.session_state.pending = None
-    st.session_state.chat_id = uuid.uuid4().hex
-    st.session_state.article_open = False
+    _show_messages(uuid.uuid4().hex, [])
 
 
 def open_chat(chat_id: str):
     save_current_chat()
     chat = next((c for c in st.session_state.chats if c["id"] == chat_id), None)
     if chat:
-        st.session_state.messages = copy.deepcopy(chat["messages"])
-        st.session_state.chat_id = chat_id
-        st.session_state.pending = None
-        st.session_state.article_open = False
+        _show_messages(chat_id, chat["messages"])
 
 
 def _plain_label(text: str) -> str:
@@ -489,16 +563,13 @@ def _plain_label(text: str) -> str:
 
 def delete_saved_chat(chat_id: str):
     """Delete a saved chat and clear it if it is currently open."""
-    st.session_state.chats = [
-        c for c in st.session_state.chats if c.get("id") != chat_id
-    ]
+    def change(chats):
+        chats[:] = [c for c in chats if c["id"] != chat_id]
+
+    update_chats(change)
     if st.session_state.chat_id == chat_id:
-        st.session_state.messages = []
-        st.session_state.chat_id = uuid.uuid4().hex
-        st.session_state.pending = None
-        st.session_state.article_open = False
+        _show_messages(uuid.uuid4().hex, [])
     st.session_state.pending_delete_chat_id = None
-    persist_chats()
 
 
 def render_saved_chats():
@@ -579,10 +650,61 @@ def ask(text: str):
     st.rerun()
 
 
+def try_again():
+    """Answer the last question once more, in place of the failed or unfinished answer."""
+    messages = st.session_state.messages
+    if messages[-1]["role"] == "assistant":
+        messages.pop()
+        st.session_state.changed = True         # save it even if it ends up with as many messages as before
+    st.session_state.pending = messages[-1]["content"]
+    st.session_state.scroll_to_last = True
+    st.rerun()
+
+
+NO_ARTICLE_NOTE = ("No matching Wikipedia article was found. This answer is from the AI’s own knowledge, "
+                   "so check it before you rely on it.")
+
+
+def write_answer(question: str, history: list, message: dict, box):
+    """Find articles, read them and show the answer while it is being written.
+    `message` is already part of the chat and is filled in along the way, so nothing is lost when
+    the reader clicks something else halfway: it then stays marked as "stopped"."""
+    def show(text="", note=""):
+        note_html = f'<div class="kv-note">{html.escape(note)}</div>\n\n' if note else ""
+        box.markdown(note_html + format_answer_html(text, len(message["sources"])), unsafe_allow_html=True)
+
+    try:
+        reply = small_talk_reply(question)
+        if reply:
+            message.update(content=reply, kind="answer")
+            return
+        show(note="Searching Wikipedia…")
+        articles = find_articles(question, history)
+        message["sources"] = [dict(title=a["title"], url=a["url"], excerpt=a["abstract"]) for a in articles]
+        if articles:
+            show(note="Reading the article…" if len(articles) == 1 else "Reading the articles…")
+            articles = read_articles(f"{question} {articles[0]['query']}", articles)
+        show(note="Writing the answer…")
+        note, shown_at = "" if articles else NO_ARTICLE_NOTE, 0.0
+        for piece in stream_answer(question, articles, history):
+            message["content"] += piece
+            if time.monotonic() - shown_at > 0.08:
+                show(re.sub(r"\s*\[[^\]]*$", "", message["content"]), note)      # hide a half-written [Source 1
+                shown_at = time.monotonic()
+        message.update(content=message["content"].strip(), kind="answer")
+    except Exception as error:
+        print(f"[Knowvia] answer failed: {type(error).__name__}: {error}", file=sys.stderr)
+        if not message["content"].strip():
+            message.update(content="", sources=[], kind="error",
+                           reason="database" if isinstance(error, DatabaseProblem) else "ai")
+
+
 _STATE_DEFAULTS = {
     "messages": [],
     "pending": None,
     "chat_id": None,          # filled below
+    "saved_count": 0,         # how many messages of the open chat are already on disk
+    "changed": False,         # True when an old message was replaced (Try again)
     "article_open": False,
     "article_full": False,
     "article_url": "",
@@ -595,8 +717,7 @@ for _key, _default in _STATE_DEFAULTS.items():
         st.session_state[_key] = copy.deepcopy(_default)
 if st.session_state.chat_id is None:
     st.session_state.chat_id = uuid.uuid4().hex
-if "chats" not in st.session_state:
-    st.session_state.chats = load_chats()
+st.session_state.chats = load_chats()      # read every time, so all windows show the same list
 
 has_messages = bool(st.session_state.messages)
 
@@ -619,18 +740,15 @@ with st.sidebar:
 
 # ---------------- Home page ----------------
 if not has_messages:
-    render_home()
-    typed = st.container().chat_input("Ask a question")
-    if typed:
-        ask(typed)
-    render_suggestions()
+    with st.container(key="home"):
+        render_home()
+        typed = st.container().chat_input("Ask a question")
+        if typed:
+            ask(typed)
+        render_suggestions()
     st.stop()
 
 # ---------------- Conversation ----------------
-typed = st.chat_input("Ask a follow-up")       # outside any container, so it stays at the bottom of the window
-if typed:
-    ask(typed)
-
 show_reader = bool(st.session_state.article_open and st.session_state.article_url)
 if show_reader:
     chat_col, reader_col = st.columns([1.25, 1], gap="large")
@@ -645,19 +763,33 @@ with chat_col:
             render_question(m["content"], idx)
             continue
         with st.chat_message("assistant"):
-            if m.get("kind") == "empty":
-                render_empty()
-            elif m.get("kind") == "error":
-                render_error()
+            if m.get("kind") == "error":
+                render_error(m.get("reason", ""))
             else:
                 sources = m.get("sources") or []
+                cited = cited_numbers(m["content"], len(sources))
+                if not sources and m["content"] and m["content"] not in CONVERSATIONAL_REPLIES.values():
+                    render_note(NO_ARTICLE_NOTE)
                 render_answer(m["content"], len(sources), idx)
-                render_sources(sources, idx)
+                if m.get("kind") == "stopped":
+                    render_note("Stopped before the answer was finished.")
+                elif sources and not cited:
+                    render_note("The answer above doesn’t point to any article, so parts of it may be from the AI’s own knowledge.")
+                    render_sources(sources, idx, "Related articles")
+                else:
+                    render_sources(sources, idx, only=cited)
                 prev = st.session_state.messages[idx - 1] if idx > 0 else {}
-                if sources:
+                if sources and m.get("kind") != "stopped":
                     render_save_answer(prev.get("content", "Answer") if prev.get("role") == "user" else "Answer",
                                        m["content"], sources, idx)
-    answer_box = st.container()
+    last_message = st.session_state.messages[-1]
+    if not st.session_state.pending and (last_message["role"] == "user" or last_message.get("kind") in ("error", "stopped")):
+        if last_message["role"] == "user":           # only in chats saved by older versions
+            render_note("This question was never answered.")
+        if st.button("Try again", key="try_again"):
+            try_again()
+    with st.container(key="answerbox"):
+        answer_box = st.empty()
     if st.session_state.pop("scroll_to_last", False):
         last = [i for i, m in enumerate(st.session_state.messages) if m["role"] == "user"]
         if last:
@@ -700,26 +832,25 @@ if reader_col is not None:
                 st.rerun()
         st.link_button("Open on Wikipedia", article_url, use_container_width=True)
 
+with st.container(key="askbar"):
+    typed = st.chat_input("Ask a follow-up")
+if typed:
+    ask(typed)
+
 # ---------------- Answer the newest question ----------------
 question = st.session_state.pending
 st.session_state.pending = None
 
 if question:
-    with answer_box:
-        render_loading()
-        # hide what is left of the previous page (such as the home page list) while the answer is prepared
-        st.markdown('<style>.block-container [data-stale="true"]{display:none !important}</style>', unsafe_allow_html=True)
-    try:
-        # earlier messages (everything before the question just added) enable follow-ups
-        result = search_and_answer(question, st.session_state.messages[:-1])
-        if not result.get("answer"):
-            st.session_state.messages.append(dict(role="assistant", content="", sources=[], kind="empty"))
-        else:
-            st.session_state.messages.append(dict(role="assistant", content=result["answer"],
-                                                  sources=result.get("sources") or [], kind="answer"))
-    except Exception as _err:
-        print(f"[Knowvia] answer failed: {type(_err).__name__}: {_err}", file=sys.stderr)
-        st.session_state.messages.append(dict(role="assistant", content="", sources=[], kind="error"))
+    # While the answer is written: hide what is left of the home page, and keep room for the answer, so the
+    # question can sit at the top of the window.
+    st.markdown('<style>.st-key-home [data-stale="true"]{display:none !important} '
+                '.st-key-answerbox{min-height:calc(100vh - 15rem)}</style>', unsafe_allow_html=True)
+    history = list(st.session_state.messages[:-1])       # what came before the question: needed for follow-ups
+    answer = dict(role="assistant", content="", sources=[], kind="stopped")
+    st.session_state.messages.append(answer)
     save_current_chat()
-    st.session_state.scroll_to_last = True
+    st.session_state.changed = True         # from here on the answer grows, so an interruption must save it again
+    write_answer(question, history, answer, answer_box)
+    save_current_chat()
     st.rerun()

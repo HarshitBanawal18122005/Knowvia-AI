@@ -1,0 +1,4 @@
+# Only this computer can open Knowvia. Without this line, anyone on the same Wi-Fi could
+# read the saved chats and use up the NVIDIA quota.
+[server]
+address = "localhost"
