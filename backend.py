@@ -29,7 +29,7 @@ load_dotenv(BASE_DIR / ".env", override=True)
 # The big Wikipedia database (10,468,881 articles).  Defaults to the project
 # folder; set WIKIPEDIA_DB_PATH in .env to keep it somewhere else.
 DB_PATH = Path(os.getenv("WIKIPEDIA_DB_PATH") or (BASE_DIR / "wikipedia_index.db")).expanduser()
-MODEL = "nvidia/nemotron-3.5-bolt-e4b"
+MODEL = "nvidia/nemotron-3.5-lightning-30b-a3b"
 NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
 INDEXED_ARTICLE_COUNT = 10_468_881   # from build_index.py (EXPECTED_ROWS)
 
@@ -68,7 +68,7 @@ def get_ai_client():
     return OpenAI(
         base_url=NVIDIA_BASE_URL,
         api_key=api_key,
-        timeout=45.0,
+        timeout=90.0,
         max_retries=1,
     )
 
@@ -373,8 +373,9 @@ def rewrite_search_query(question: str, history=None) -> str:
         response = get_ai_client().chat.completions.create(
             model=MODEL,
             messages=[{"role": "user", "content": prompt}],
-            max_tokens=90,
+            max_tokens=600,
             temperature=0,
+            extra_body={"chat_template_kwargs": {"enable_thinking": False}},
         )
         rewritten = (response.choices[0].message.content or "").strip().strip('"`\' .')
         # Guard against an empty, bloated, or accidentally answered response.
@@ -447,8 +448,9 @@ def generate_answer(question, articles, history):
     response = get_ai_client().chat.completions.create(
         model=MODEL,
         messages=messages,
-        max_tokens=850,
+        max_tokens=3000,
         temperature=0.25,
+        extra_body={"chat_template_kwargs": {"enable_thinking": False}},
     )
 
     answer = response.choices[0].message.content
