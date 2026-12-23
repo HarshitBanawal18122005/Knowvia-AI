@@ -33,9 +33,14 @@ connections stay open. No check is skipped for it.
 
 ## When the AI is busy
 
-Free AI services are often busy for a moment. Knowvia then waits and tries again for about a minute, and shows that it is
-waiting. If the AI still doesn't answer, the reader sees the beginning of the Wikipedia article and the reason. If only the
-check for hidden instructions couldn't be done, the page says that too.
+Free AI services are often busy. Knowvia then asks the next AI immediately, in this order:
+
+1. The normal model at NVIDIA. All tests below were made with this one.
+2. Other models at NVIDIA (`BACKUP_MODELS` in `backend.py`).
+3. A model on your own computer, if [Ollama](https://ollama.com) is installed. It is started when it is needed, has no limit
+   and also works without internet. `ollama pull llama3.2:3b` is enough. Its answers are simpler.
+
+The page says when a backup helped. If nobody can answer, it shows the beginning of the Wikipedia article and the reason.
 
 ## Security
 

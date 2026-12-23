@@ -30,8 +30,10 @@ import math
 import os
 import re
 import secrets
+import shutil
 import sqlite3
 import ssl
+import subprocess
 import sys
 import threading
 import time
@@ -59,13 +61,18 @@ load_dotenv(BASE_DIR / ".env", override=True)
 # The big Wikipedia database. Defaults to the project folder; set WIKIPEDIA_DB_PATH in .env to keep it somewhere else.
 DB_PATH = BASE_DIR / Path(os.getenv("WIKIPEDIA_DB_PATH") or "wikipedia_index.db").expanduser()
 MODEL = "nvidia/nemotron-3.5-lightning-30b-a3b"
+# Asked in this order when the model above is busy. Each one has its own limit.
+BACKUP_MODELS = ["nvidia/nemotron-3.5-super-vl-120b-a12b", "qwen/qwen4-35b-a3b", "z-ai/glm-5.3-flash", "google/gemma-3-12b-it"]
+# The last backup: Ollama on this computer. It has no limit and needs no internet. "" chooses an installed model.
+OLLAMA_URL = os.getenv("OLLAMA_URL") or "http://127.0.0.1:11434"
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL") or ""
 NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
 
 
 def check_configuration() -> list:
     """Return a list of human-readable setup problems (empty list = ready)."""
     problems = []
-    if not os.getenv("NVIDIA_API_KEY"):
+    if not os.getenv("NVIDIA_API_KEY") and not _find_ollama():
         problems.append("NVIDIA_API_KEY was not found. Add it to the .env file next to curio_app.py.")
     if not DB_PATH.exists():
         problems.append(f"The Wikipedia database was not found at: {DB_PATH}")
@@ -178,7 +185,7 @@ def _database_problem(path: str, size: int) -> str:
 def get_ai_client():
     api_key = os.getenv("NVIDIA_API_KEY")
     if not api_key:
-        raise RuntimeError("NVIDIA_API_KEY is not set.")
+        raise NoAnswer("NVIDIA_API_KEY is not set.")
     return OpenAI(
         base_url=NVIDIA_BASE_URL,
         api_key=api_key,
@@ -202,70 +209,272 @@ def _patient_connection():
         return None
 
 
-AI_WAITS = (1, 2, 4, 8, 15, 30)     # seconds between the attempts when the AI is busy. NVIDIA counts questions per minute
-AI_PAUSE = 0.5                      # seconds, longer after each empty reply
-_quiet_until = [0.0]                # while the AI is busy, nobody asks anything
-_gave_up = [-1000.0]                # when all attempts failed the last time
+# ==========================================================================
+# ASKING THE AI
+#
+# A free AI is often busy. Waiting for it would make every answer slow, so ask_ai() goes to the next one immediately:
+#
+#   1. MODEL                 the one that all tests were made with
+#   2. BACKUP_MODELS         other models at NVIDIA
+#   3. Ollama                a small model on this computer
+#
+# A model that was busy gets a short rest and is used again after that.
+# ==========================================================================
+
+AI_WAITS = (2, 5, 10, 20)           # seconds, only when even Ollama can't answer
+FIRST_WORD_TIME = 20                # seconds. Slower than this counts as no answer
+_resting = {}                       # model -> until when the others are asked first
+_too_slow = {}                      # model -> until when it isn't asked at all, because it takes many seconds to fail
+_broken = {}                        # model -> why it can't be used at all, until Knowvia is restarted
 _at_once = threading.Semaphore(6)   # not more short questions than this at the same moment
 _reader = threading.local()         # .tell(text) shows a line to the reader while waiting
+_helped = set()                     # the backups that were used since the last question
+
+
+class NoAnswer(RuntimeError):
+    """The AI replied, but without any text, or it took too long."""
 
 
 def tell_reader(function):
     """The page gives a function here that shows a line of text. It is used when the AI makes the reader wait."""
-    _reader.tell = function
+    _reader.tell, _reader.used = function, ""
+    _helped.clear()
+
+
+def backup_used(any_step: bool = False) -> str:
+    """The name of the backup AI that wrote the last answer, or "" when it was the normal one.
+    any_step=True: also when a backup only helped with a part, for the claims that are checked at the same time."""
+    return ", ".join(sorted(_helped)) if any_step else getattr(_reader, "used", "")
 
 
 def ai_is_busy() -> bool:
-    return time.monotonic() < _quiet_until[0]
+    return time.monotonic() < _resting.get(MODEL, 0)
 
 
 def why_no_answer(error: Exception) -> str:
     """One word for the page: what went wrong with the AI."""
     status = getattr(error, "status_code", None)
-    if status in (401, 403):
+    if status == 401:
         return "key"
-    if status in (404, 410):
+    if status in (400, 403, 404, 410, 422):
         return "model"
-    if status == 429 or (status or 0) >= 500:
+    if status in (408, 409, 425, 429) or (status or 0) >= 500:
         return "busy"
-    if isinstance(error, APITimeoutError):
+    if isinstance(error, (APITimeoutError, TimeoutError)):
         return "slow"
     if isinstance(error, APIConnectionError):
         return "offline"
     return "ai"
 
 
-def ask_ai(**details):
-    """Ask the AI. Free services are often busy for a moment, so wait and try again instead of giving up."""
-    waits = [] if time.monotonic() - _gave_up[0] < 20 else list(AI_WAITS)       # it just failed for a whole minute
-    slow = 0
-    while True:
-        pause = _quiet_until[0] - time.monotonic()
-        if pause > 0:
-            time.sleep(min(pause, 30))
+def _without_thoughts(pieces):
+    """Some models write down their thoughts first, between <think> and </think>. The reader doesn't need them."""
+    start, thinking, decided = "", False, False
+    for piece in pieces:
+        if decided and not thinking:
+            yield piece
+            continue
+        start += piece
+        if not decided and len(start.lstrip()) >= 7:
+            thinking, decided = start.lstrip().startswith("<think>"), True
+        if thinking and "</think>" in start:
+            start, thinking = start.split("</think>", 1)[1].lstrip(), False
+        if decided and not thinking and start:
+            yield start
+            start = ""
+    if start and not thinking:
+        yield start
+
+
+def _started(pieces, close):
+    """Wait for the first word, so that another AI can still take over when none comes. Then hand on everything."""
+    pieces, first = iter(pieces), ""
+    try:
+        for piece in pieces:
+            first += piece
+            if first.strip():
+                break
+        if not first.strip():
+            raise NoAnswer("The AI returned an empty answer.")
+    except BaseException:
+        close()
+        raise
+
+    def everything():
         try:
-            answer = get_ai_client().chat.completions.create(model=MODEL, **details)
-            _gave_up[0] = -1000.0
-            return answer
-        except (APIConnectionError, APIStatusError) as error:
-            reason = why_no_answer(error)
-            slow += reason == "slow"
-            print(f"[Knowvia] the AI didn't answer ({reason}): {type(error).__name__}: {str(error)[:200]}", file=sys.stderr)
-            if reason in ("key", "model", "ai") or not waits or slow > 1:
-                if reason in ("busy", "offline", "slow"):
-                    _gave_up[0] = time.monotonic()
-                raise
-            wait = waits.pop(0)
-            asked_for = getattr(getattr(error, "response", None), "headers", {}).get("retry-after", "")
-            if asked_for.isdigit():
-                wait = max(wait, min(int(asked_for), 30))
-            if reason == "busy":
-                _quiet_until[0] = max(_quiet_until[0], time.monotonic() + wait)
-            tell = getattr(_reader, "tell", None)
-            if tell:
-                tell(f"The AI is busy. Trying again in {wait} second{'s' if wait > 1 else ''}…")
-            if reason != "busy":
-                time.sleep(wait)
+            yield first
+            yield from pieces
+        finally:
+            close()
+    return everything()
+
+
+def _ask_nvidia(model: str, messages: list, max_tokens: int, temperature: float, stream: bool):
+    answer = get_ai_client().chat.completions.create(
+        model=model, messages=messages, max_tokens=max_tokens, temperature=temperature, stream=stream, timeout=FIRST_WORD_TIME,
+        extra_body={"chat_template_kwargs": {"enable_thinking": False}})
+    if not stream:
+        text = "".join(_without_thoughts([(answer.choices[0].message.content or "") if answer.choices else ""]))
+        if not text.strip():
+            raise NoAnswer("The AI returned an empty reply.")
+        return text
+
+    def pieces():
+        begin, something = time.monotonic(), False
+        for chunk in answer:
+            piece = (chunk.choices[0].delta.content or "") if chunk.choices else ""
+            something = something or bool(piece.strip())
+            if not something and time.monotonic() - begin > FIRST_WORD_TIME:       # it only thinks and thinks
+                raise TimeoutError("no word yet")
+            yield piece
+    return _started(_without_thoughts(pieces()), answer.close)
+
+
+# ---------------- the AI on this computer
+_local_web = urllib3.PoolManager(maxsize=4, retries=False)
+_local = {"model": None, "asked": -1000.0, "started": False, "can_think": True}
+_LOCAL_ROOM, _LOCAL_LETTERS = 8192, 16_000      # tokens the small model can read at once, and letters for the articles
+
+
+def _find_ollama() -> str:
+    """The Ollama model to use, or "". Starts Ollama when it is installed but not running."""
+    if _local["model"] and time.monotonic() - _local["asked"] < 600:
+        return _local["model"]
+    if _local["model"] == "" and time.monotonic() - _local["asked"] < 60:
+        return ""
+    names = None
+    for wait in (0, 1, 2, 3):
+        time.sleep(wait)
+        try:
+            answer = _local_web.request("GET", f"{OLLAMA_URL}/api/tags", timeout=2)
+            names = [m["name"] for m in json.loads(answer.data)["models"]]
+            break
+        except (urllib3.exceptions.HTTPError, ValueError, KeyError):
+            program = shutil.which("ollama")
+            if not program or "127.0.0.1" not in OLLAMA_URL:
+                break
+            if not _local["started"]:
+                _local["started"] = True
+                print("[Knowvia] starting Ollama as a backup", file=sys.stderr)
+                subprocess.Popen([program, "serve"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    names = [n for n in names or [] if not re.search(r"embed|bge|minilm|vision|code", n)]
+    wanted = [n for n in names if OLLAMA_MODEL and n.startswith(OLLAMA_MODEL)] or \
+             [n for start in ("llama3.2:3b", "llama3.2", "qwen3", "gemma3", "llama3") for n in names if n.startswith(start)] or names
+    _local.update(model=wanted[0] if wanted else "", asked=time.monotonic())
+    return _local["model"]
+
+
+def _shorter(messages: list) -> list:
+    """The same messages with shorter articles and less of the chat, because the small model can't read as much.
+    The rules stay complete."""
+    if len(messages) > 2:
+        messages = messages[:1] + [{**m, "content": m["content"][:800]} for m in messages[1:-1][-2:]] + messages[-1:]
+    block = re.compile(r"(<<<TEXT [0-9a-f]{8}\n)(.*?)(\nTEXT [0-9a-f]{8}>>>)", re.S)
+    texts = block.findall(messages[-1]["content"])
+    if sum(len(t[1]) for t in texts) <= _LOCAL_LETTERS:
+        return messages
+    room = _LOCAL_LETTERS // len(texts)
+    return messages[:-1] + [{**messages[-1], "content": block.sub(lambda m: m[1] + m[2][:room].rsplit(" ", 1)[0] + m[3], messages[-1]["content"])}]
+
+
+def _ask_ollama(model: str, messages: list, max_tokens: int, temperature: float, stream: bool):
+    body = {"model": model, "messages": _shorter(messages), "stream": True, "keep_alive": "10m",
+            "options": {"num_ctx": _LOCAL_ROOM, "num_predict": min(max_tokens, 1500), "temperature": temperature}}
+    if _local["can_think"]:
+        body["think"] = False
+    for _ in range(2):
+        answer = _local_web.request("POST", f"{OLLAMA_URL}/api/chat", body=json.dumps(body), preload_content=False,
+                                    headers={"Content-Type": "application/json"}, timeout=urllib3.Timeout(connect=3, read=150))
+        if answer.status == 400 and "think" in body:            # older versions and some models don't know this setting
+            answer.read()                           # otherwise the rest of this reply gets into the next one
+            answer.release_conn()
+            _local["can_think"] = False
+            del body["think"]
+            continue
+        break
+    if answer.status != 200:
+        said = answer.read()[:200]
+        answer.release_conn()
+        raise NoAnswer(f"Ollama said {answer.status}: {said!r}")
+
+    def pieces():
+        rest = b""
+        for data in answer.stream(1024 if not stream else 64):
+            *lines, rest = (rest + data).split(b"\n")
+            for line in filter(None, lines):
+                yield json.loads(line).get("message", {}).get("content", "")
+        if rest.strip():
+            yield json.loads(rest).get("message", {}).get("content", "")
+    words = _started(_without_thoughts(pieces()), answer.close)
+    return words if stream else "".join(words)
+
+
+_last_problem = [NoAnswer("No AI could be asked.")]
+_gave_up = [-1000.0]                # when nobody could answer the last time
+
+
+def _models_now() -> list:
+    """The models to ask, in order. One that was busy a moment ago comes last, but it is still asked before Ollama."""
+    now = time.monotonic()
+    usable = [m for m in [MODEL, *BACKUP_MODELS] if m not in _broken and now >= _too_slow.get(m, 0)]
+    return sorted(usable, key=lambda m: _resting.get(m, 0) if _resting.get(m, 0) > now else 0)
+
+
+def ask_ai(messages: list, max_tokens: int, temperature: float, stream: bool = False):
+    """Ask the AI, and another one when it can't answer. Returns the text, or with stream=True its pieces, which
+    start only when the first word is there. Raises when nobody answers, which should almost never happen."""
+    started, problem = time.monotonic(), _last_problem[0]
+    waits = [] if started - _gave_up[0] < 20 else list(AI_WAITS)            # don't wait for every small question
+    while True:
+        begin, again = time.monotonic(), True
+        for model in _models_now():
+            while True:
+                try:
+                    answer = _ask_nvidia(model, messages, max_tokens, temperature, stream)
+                    _reader.used, _gave_up[0] = "" if model == MODEL else model.split("/")[-1], -1000.0
+                    _resting.pop(model, None)
+                    if model != MODEL:
+                        _helped.add(_reader.used)
+                    return answer
+                except (APIConnectionError, APIStatusError, NoAnswer, TimeoutError, OSError) as error:
+                    problem, reason = error, why_no_answer(error)
+                    _last_problem[0] = error
+                    print(f"[Knowvia] {model} didn't answer ({reason}): {type(error).__name__}: {str(error)[:160]}", file=sys.stderr)
+                if reason not in ("offline", "ai") or not again:
+                    break
+                again = False                           # a lost connection or an empty reply: try the same one once more
+            if reason == "key":
+                _broken.update(dict.fromkeys([MODEL, *BACKUP_MODELS], reason))      # one key is used for all of them
+            elif reason == "model":
+                _broken[model] = reason
+            else:
+                wish = getattr(getattr(problem, "response", None), "headers", {}).get("retry-after", "")
+                _resting[model] = time.monotonic() + (min(int(wish), 60) if wish.isdigit() else 20 if reason == "busy" else 5)
+                if reason == "slow":
+                    _too_slow[model] = time.monotonic() + 60
+            if reason in ("offline", "key") or time.monotonic() - begin > 25:
+                break                                   # the others are at the same place and wouldn't answer either
+        local = _find_ollama()
+        if local:
+            try:
+                tell = getattr(_reader, "tell", None)
+                if tell and stream:
+                    tell("NVIDIA is busy. The AI on this computer is writing the answer…")
+                answer = _ask_ollama(local, messages, max_tokens, temperature, stream)
+                _reader.used = f"{local} on this computer"
+                _helped.add(_reader.used)
+                return answer
+            except (urllib3.exceptions.HTTPError, NoAnswer, OSError, ValueError) as error:
+                print(f"[Knowvia] Ollama didn't answer: {type(error).__name__}: {str(error)[:160]}", file=sys.stderr)
+        if not waits or time.monotonic() - started > 60 or all(m in _broken for m in [MODEL, *BACKUP_MODELS]):
+            _gave_up[0] = time.monotonic()
+            raise problem
+        wait = waits.pop(0)
+        tell = getattr(_reader, "tell", None)
+        if tell:
+            tell(f"Every AI is busy. Trying again in {wait} seconds…")
+        time.sleep(wait)
 
 
 @st.cache_resource(show_spinner=False)
@@ -278,8 +487,16 @@ def warm_up() -> bool:
             pass                                        # the real question will show what is wrong
     _WORK.submit(quietly, search_wikipedia, "Wikipedia")
     _WEB.submit(quietly, get_json, "https://en.wikipedia.org/w/api.php?action=query&meta=siteinfo&format=json")
-    _WEB.submit(quietly, lambda: get_ai_client().models.list())
+    _WEB.submit(quietly, _forget_missing_models)
     return True
+
+
+def _forget_missing_models():
+    """NVIDIA adds and removes models. This also opens the connection to it."""
+    there = {m.id for m in get_ai_client().models.list().data}
+    for model in BACKUP_MODELS:
+        if there and model not in there:
+            _broken[model] = "model"
 
 
 # ==========================================================================
@@ -1390,21 +1607,9 @@ MAX_RESEARCH_SOURCES = 8  # with more, the AI starts to mix up which fact came f
 
 
 def _ask(prompt: str) -> str:
-    """A short, exact reply from the AI, for planning and sorting. An empty reply counts as a failure."""
+    """A short, exact reply from the AI, for planning and sorting."""
     with _at_once:
-        for attempt in range(4):
-            response = ask_ai(
-                messages=[{"role": "user", "content": prompt}],
-                max_tokens=700,
-                temperature=0 if attempt == 0 else 0.3,         # with 0 it would only repeat itself
-                timeout=40,
-                extra_body={"chat_template_kwargs": {"enable_thinking": False}},
-            )
-            reply = (response.choices[0].message.content or "") if response.choices else ""
-            if reply.strip():
-                return reply
-            time.sleep(attempt * AI_PAUSE)
-    raise RuntimeError("The AI returned an empty reply.")
+        return ask_ai([{"role": "user", "content": prompt}], max_tokens=700, temperature=0)
 
 
 def _ask_for_lines(prompt: str) -> list:
@@ -1741,7 +1946,7 @@ def check_claims(message: str, history=None):
             except Empty:
                 if ai_is_busy() and not told:
                     told = True
-                    yield "The AI is busy, waiting a moment", claims, articles
+                    yield "The AI is busy, asking another one", claims, articles
         for finished in checks:
             articles = articles + _without_repeats(finished.result(), known=articles)
     yield "Done", claims, articles
@@ -1891,31 +2096,8 @@ def stream_answer(question, articles, history=None, deep=False, plan=()):
         ),
     })
 
-    for attempt in range(1, 6):
-        something = False
-        stream = ask_ai(
-            messages=messages,
-            max_tokens=6000 if deep else 3000,
-            temperature=0.25,
-            timeout=60,
-            extra_body={"chat_template_kwargs": {"enable_thinking": False}},
-            stream=True,
-        )
-        try:
-            with closing(stream):
-                for chunk in stream:
-                    piece = (chunk.choices[0].delta.content or "") if chunk.choices else ""
-                    something = something or bool(piece.strip())
-                    if something and piece:
-                        yield piece
-        except Exception as error:
-            if something or attempt == 5:           # half an answer can't be continued
-                raise
-            print(f"[Knowvia] the answer broke off before it started: {type(error).__name__}", file=sys.stderr)
-        if something:
-            return
-        time.sleep(attempt * AI_PAUSE)
-    raise RuntimeError("The AI returned an empty answer.")
+    with closing(ask_ai(messages, max_tokens=6000 if deep else 3000, temperature=0.25, stream=True)) as pieces:
+        yield from pieces
 
 
 def answer_safely(question, articles, history=None, deep=False, plan=()):

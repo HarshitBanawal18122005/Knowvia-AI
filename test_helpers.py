@@ -19,13 +19,15 @@ RESULTS = Path(__file__).with_name("test_results")
 
 def slow_down():
     """Space out all questions to the AI, and wait and try again when it is busy."""
-    backend.AI_WAITS = ()              # the waiting is done here
+    # Only the normal model is tested, and the waiting is done here
+    backend.AI_WAITS, backend.BACKUP_MODELS, backend._find_ollama, backend.FIRST_WORD_TIME = (), [], lambda: "", 90
     completions = backend.get_ai_client().chat.completions
     if getattr(completions, "slowed_down", False):
         return
     ask, lock, next_call = completions.create, threading.Lock(), [0.0]
 
     def create(**details):
+        backend._too_slow.clear()
         for attempt in range(8):
             with lock:
                 start = max(time.monotonic(), next_call[0])

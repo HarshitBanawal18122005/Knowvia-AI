@@ -35,7 +35,7 @@ st.set_page_config(page_title="Knowvia", layout="wide")
 # ==========================================================================
 # BACKEND  (real Wikipedia search + answer pipeline - see backend.py)
 # ==========================================================================
-from backend import (CONVERSATIONAL_REPLIES, DatabaseProblem, answer_safely, answer_without_ai, check_claims,  # noqa: E402
+from backend import (CONVERSATIONAL_REPLIES, DatabaseProblem, answer_safely, answer_without_ai, backup_used, check_claims,  # noqa: E402
                      check_configuration, check_markers, claims_answer, find_articles, get_json, read_articles, research,
                      safe_text, search_wikipedia, small_talk_reply, tell_reader, warm_up, why_no_answer)
 
@@ -461,7 +461,8 @@ def render_error(reason: str = ""):
 
 
 AI_PROBLEMS = {
-    "busy": "NVIDIA’s AI is too busy right now, even after trying for a minute. Ask again in a few minutes.",
+    "busy": "NVIDIA’s AI is too busy right now and no backup AI could answer. Start Ollama on this computer, or ask again in a "
+            "few minutes.",
     "slow": "NVIDIA’s AI took too long to answer. Ask again in a moment.",
     "offline": "The AI couldn’t be reached. Check your internet connection and ask again.",
     "key": "NVIDIA didn’t accept the key. Check NVIDIA_API_KEY in the .env file, then restart Knowvia.",
@@ -779,7 +780,8 @@ def write_answer(question: str, history: list, message: dict, box, mode: str = "
             message.update(content=reply, kind="answer")
             return
         if mode == "check":
-            message.update(content=gather_claims(question, history, message, show), kind="answer")
+            message.update(content=gather_claims(question, history, message, show), kind="answer",
+                           ai=backup_used(any_step=True))
             return
         deep = mode == "deep"
         articles, plan = (gather_deep if deep else gather_articles)(question, history, message, show)
@@ -791,7 +793,7 @@ def write_answer(question: str, history: list, message: dict, box, mode: str = "
                 show(re.sub(r"\s*\[[^\]]*$", "", message["content"]), note)      # hide a half-written [Source 1
                 shown_at = time.monotonic()
         keep_sources(message, articles)          # again, because the guard may have found something in the meantime
-        message.update(content=check_markers(message["content"].strip(), articles), kind="answer")
+        message.update(content=check_markers(message["content"].strip(), articles), kind="answer", ai=backup_used())
     except Exception as error:
         print(f"[Knowvia] answer failed: {type(error).__name__}: {error}", file=sys.stderr)
         if not message["content"].strip():
@@ -908,6 +910,8 @@ with chat_col:
                     render_note("The full articles couldn’t be opened, so this answer only uses their introductions.")
                 if m.get("orders_removed") and m.get("kind") != "stopped":
                     render_note("Hidden instructions for the AI were found and left out in: " + ", ".join(m["orders_removed"]) + ".")
+                if m.get("ai") and m.get("kind") != "stopped":
+                    render_note(f"NVIDIA’s normal model was busy, so a backup AI helped: {m['ai']}.")
                 if m.get("not_checked") and m.get("kind") != "stopped":
                     render_note("The AI was too busy to check these articles for hidden instructions. Look at the sources yourself.")
                 if m.get("searches") and m.get("kind") != "stopped":
