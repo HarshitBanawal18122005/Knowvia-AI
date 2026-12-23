@@ -36,3 +36,6 @@ curio_chats.json
 articles.csv
 test_articles.csv
 wikipedia_articles.csv
+
+# Only the short run of test_attacks.py; attacks.md has everything
+test_results/normal_articles.md

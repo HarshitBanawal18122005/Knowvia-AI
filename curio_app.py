@@ -4,9 +4,10 @@ Knowvia: ask questions, get answers from Wikipedia (Streamlit).
 Run:  python3 -m streamlit run curio_app.py
 
 The search and the AI live in backend.py. This file only shows the page and keeps the chats.
-A saved question has: role, content and deep (True for Deep research).
+A saved question has: role, content and mode ("quick", "deep" or "check").
 A saved answer has: role, content, kind ("answer", "stopped" or "error"), sources (a list of dicts with
-title, url and excerpt) and, after Deep research, searches (what was searched for).
+title, url, excerpt and warning), after Deep research and claim checks also searches (what was searched for), and
+orders_removed when an article had hidden instructions for the AI.
 Setup (API key, database location) is described in README.md.
 
 Saved chats are written to curio_chats.json next to this file, so they survive an app restart.
@@ -34,8 +35,9 @@ st.set_page_config(page_title="Knowvia", layout="wide")
 # ==========================================================================
 # BACKEND  (real Wikipedia search + answer pipeline - see backend.py)
 # ==========================================================================
-from backend import (CONVERSATIONAL_REPLIES, DatabaseProblem, check_configuration, check_markers, find_articles,  # noqa: E402
-                     get_json, read_articles, research, small_talk_reply, stream_answer)
+from backend import (CONVERSATIONAL_REPLIES, DatabaseProblem, answer_safely, answer_without_ai, check_claims,  # noqa: E402
+                     check_configuration, check_markers, claims_answer, find_articles, get_json, read_articles, research,
+                     safe_text, search_wikipedia, small_talk_reply, tell_reader, warm_up, why_no_answer)
 
 
 # ==========================================================================
@@ -120,10 +122,10 @@ html, body, .stApp, [data-testid="stAppViewContainer"], [data-testid="stMain"]{ 
 
 [data-testid="stHeaderActionElements"]{ display:none; }        /* link icon next to headings */
 
-/* Deep research switch: grey when off, white when on */
-.st-key-deep_switch label:has(input:checked) > div:first-of-type{ background:var(--text) !important; }
-.st-key-deep_switch label:has(input:checked) > div:first-of-type > div{ background:#000 !important; }
-.st-key-deep_switch label p span{ color:var(--muted) !important; }
+/* Quick answer / Deep research / Check a claim */
+.st-key-mode_choice [role="radiogroup"]{ gap:.2rem 1.3rem; }
+.st-key-mode_choice label p{ color:var(--muted); font-size:.95rem; }
+.st-key-mode_choice label:has(input:checked) p{ color:var(--text); }
 
 /* Conversation */
 [data-testid="stChatMessage"]{ background:transparent !important; border:0; padding:0; gap:0; }
@@ -133,6 +135,9 @@ html, body, .stApp, [data-testid="stAppViewContainer"], [data-testid="stMain"]{ 
 [data-testid="stChatMessage"] h1, .st-key-answerbox h1, [data-testid="stChatMessage"] h2, .st-key-answerbox h2, [data-testid="stChatMessage"] h3, .st-key-answerbox h3, [data-testid="stChatMessage"] h4, .st-key-answerbox h4{
   font-size:1.15rem; font-weight:600; line-height:1.35; padding:.7rem 0 .2rem; }
 .kv-q{ font-size:1.5rem; font-weight:600; line-height:1.3; white-space:pre-wrap; scroll-margin-top:4.5rem; }
+.kv-q.long{ font-size:1.05rem; font-weight:400; line-height:1.55; border-left:2px solid var(--line); padding-left:1rem; }
+[data-testid="stChatMessage"] blockquote, .st-key-answerbox blockquote{ border-left:2px solid #4a4a4a; margin:.2rem 0 1rem; padding:.1rem 0 .1rem 1rem; opacity:1; }
+[data-testid="stChatMessage"] blockquote p, .st-key-answerbox blockquote p{ color:#c9c9c9; margin:0; }
 .kv-gap{ border-top:1px solid var(--line); margin:1.4rem 0 1rem; }
 .kv-cite{ font-size:.8em; color:var(--link) !important; text-decoration:none; padding:0 .15em; }
 [data-testid="stChatMessage"] code, .st-key-answerbox code{ background:var(--raised); color:var(--text); }
@@ -150,6 +155,8 @@ html, body, .stApp, [data-testid="stAppViewContainer"], [data-testid="stMain"]{ 
 [class*="st-key-read_article_"] button p{ text-align:left; color:#c9c9c9; width:100%; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 [class*="st-key-read_article_"] button:hover p{ color:var(--text); }
 .stApp [class*="st-key-read_article_"] [data-testid="stButton"] button:hover, .stApp [class*="st-key-read_article_"][data-testid="stButton"] button:hover, .stApp [class*="st-key-read_article_"] button:hover{ background:transparent !important; }
+
+.kv-warn{ color:#e0b050 !important; font-size:.92rem; line-height:1.5; padding:.45rem .1rem .7rem; border-bottom:1px solid var(--line); }
 
 /* Article panel */
 .st-key-reader{ border-left:1px solid var(--line); padding-left:1.5rem; }
@@ -199,7 +206,10 @@ def _merge_repeated_markers(line: str) -> str:
 
 
 def format_answer_html(answer_text: str, n_sources: int = 0, uid: int = 0) -> str:
-    """Turn "[Source 2]" into a small link to that source. Numbers that match no source are left out."""
+    """Turn "[Source 2]" into a small link to that source. Numbers that match no source are left out.
+    safe_text() comes first, because the page shows this text as HTML."""
+    answer_text = safe_text(answer_text)
+
     def repl(m):
         nums = [int(n) for n in _NUM.findall(m.group(1))]
         if "source" not in m.group(1).lower() and not all(1 <= n <= n_sources for n in nums):
@@ -220,7 +230,8 @@ def render_note(text: str):
 
 
 def render_question(text: str, uid: int = 0):
-    st.markdown(f'<div class="kv-q" id="kv-q-{uid}">{html.escape(text)}</div>', unsafe_allow_html=True)
+    size = "kv-q long" if len(text) > 220 else "kv-q"             # a pasted message is too long for big letters
+    st.markdown(f'<div class="{size}" id="kv-q-{uid}">{html.escape(text)}</div>', unsafe_allow_html=True)
 
 
 def scroll_to_question(uid: int):
@@ -258,17 +269,20 @@ def render_sources(sources, uid: int = 0, heading: str = "Sources", only=None):
                 st.session_state.article_html = ""
                 st.session_state.article_error = ""
                 st.rerun()
+            if source.get("warning"):
+                st.markdown(f'<div class="kv-warn">{html.escape(source["warning"])}</div>', unsafe_allow_html=True)
 
 
 def answer_markdown(question: str, answer: str, sources) -> str:
     cited = cited_numbers(answer, len(sources))
-    lines = [f"# {question}", "", answer, "", "## Sources" if cited else "## Related articles", ""]
+    lines = [f"# {_short(question, 200)}", "", safe_text(answer), "", "## Sources" if cited else "## Related articles", ""]
     for i, source in enumerate(sources, 1):
         if cited and i not in cited:
             continue
         title = str(source.get("title") or f"Source {i}")
         url = str(source.get("url") or "")
-        lines.append(f"- Source {i}: [{title}]({url})" if url else f"- Source {i}: {title}")
+        lines.append((f"- Source {i}: [{title}]({url})" if url else f"- Source {i}: {title}")
+                     + (f". {source['warning']}" if source.get("warning") else ""))
     return "\n".join(lines) + "\n"
 
 
@@ -442,8 +456,17 @@ def render_error(reason: str = ""):
     if reason == "database":
         render_note("The Wikipedia database couldn’t be read, so there is no answer. The exact error is in the terminal.")
     else:
-        render_note("That didn’t work: the AI service gave no answer. Ask again in a moment. "
-                    "The exact error is in the terminal.")
+        render_note(AI_PROBLEMS.get(reason, "That didn’t work: the AI gave no answer. Ask again in a moment. "
+                                            "The exact error is in the terminal."))
+
+
+AI_PROBLEMS = {
+    "busy": "NVIDIA’s AI is too busy right now, even after trying for a minute. Ask again in a few minutes.",
+    "slow": "NVIDIA’s AI took too long to answer. Ask again in a moment.",
+    "offline": "The AI couldn’t be reached. Check your internet connection and ask again.",
+    "key": "NVIDIA didn’t accept the key. Check NVIDIA_API_KEY in the .env file, then restart Knowvia.",
+    "model": "NVIDIA doesn’t offer this AI model any more. Choose another one as MODEL in backend.py.",
+}
 
 
 # --------------------------------------------------------------------------
@@ -628,12 +651,19 @@ SUGGESTIONS = ["What is artificial intelligence?", "Explain photosynthesis.",
                "Who was Albert Einstein?", "What is quantum computing?"]
 
 
+CLAIM_SUGGESTIONS = ["The Great Wall of China can be seen from the Moon.", "Humans use only 10 percent of their brain.",
+                     "Mount Everest is the highest mountain above sea level.", "Napoleon was unusually short."]
+
+
 def render_suggestions():
     """Plain list of example questions; a click asks the question."""
     with st.container(key="suggestions"):
-        for i, question_text in enumerate(SUGGESTIONS):
-            if st.button(question_text, key=f"sugg_{i}", use_container_width=True):
+        checking = st.session_state.mode == "check"
+        for i, question_text in enumerate(CLAIM_SUGGESTIONS if checking else SUGGESTIONS):
+            if st.button(question_text, key=f"{'claim' if checking else 'sugg'}_{i}", use_container_width=True):
                 ask(question_text)
+        if checking:
+            return
         if st.button("Pick a random article", key="sugg_random", use_container_width=True):
             ask(f"Tell me about {random_wikipedia_title()}.")
         featured = get_featured_article()      # last, so a slow feed never delays the rest of the page
@@ -642,13 +672,19 @@ def render_suggestions():
             ask(f"Tell me about {featured['title']}.")
 
 
+MODES = {"quick": "Quick answer", "deep": "Deep research", "check": "Check a claim"}
+
+
 def question_box(placeholder: str) -> str:
-    """The question field with the Deep research switch below it. Returns the question when one was sent."""
-    field = st.container()                                  # the switch is read first, so its state is never lost
-    if "deep_switch" not in st.session_state:
-        st.session_state.deep_switch = st.session_state.deep
-    st.session_state.deep = st.toggle("Deep research :gray[takes longer, reads more articles]", key="deep_switch")
-    return field.chat_input(placeholder)
+    """The question field with the three modes below it. Returns the question when one was sent."""
+    field = st.container()                                  # the mode is read first, so it is never lost
+    if "mode_choice" not in st.session_state:
+        st.session_state.mode_choice = st.session_state.mode
+    st.session_state.mode = st.radio("What to do", list(MODES), format_func=MODES.get, key="mode_choice", horizontal=True,
+                                     label_visibility="collapsed")
+    if st.session_state.mode == "check":
+        placeholder = "Paste a claim or a forwarded message"
+    return field.chat_input(placeholder, key="question")
 
 
 def without_outer_quotes(text: str) -> str:
@@ -663,7 +699,7 @@ def without_outer_quotes(text: str) -> str:
 def ask(text: str):
     """Add the question to the chat and reload; the answer is generated at the end of the next run."""
     text = without_outer_quotes(text)
-    st.session_state.messages.append(dict(role="user", content=text, deep=st.session_state.deep))
+    st.session_state.messages.append(dict(role="user", content=text, mode=st.session_state.mode))
     st.session_state.pending = text
     st.session_state.scroll_to_last = True
     st.rerun()
@@ -705,7 +741,26 @@ def gather_deep(question: str, history: list, message: dict, show) -> tuple:
     return articles, plan
 
 
-def write_answer(question: str, history: list, message: dict, box, deep: bool = False):
+def gather_claims(question: str, history: list, message: dict, show) -> str:
+    """Check the claims in a message and show each step. Returns the finished answer."""
+    done, claims, articles = [], [], []
+    for step, claims, articles in check_claims(question, history):
+        show(note="\n".join(done + [step + "…"]))
+        done.append(step)
+        message["searches"] = [claim["query"] for claim in claims]
+    keep_sources(message, articles)
+    return claims_answer(claims, articles)
+
+
+def keep_sources(message: dict, articles: list):
+    """Save which articles an answer used."""
+    message["sources"] = [dict(title=a["title"], url=a["url"], excerpt=a["abstract"], warning=a.get("warning", "")) for a in articles]
+    message["intros_only"] = bool(articles) and not any(a.get("read_in_full") for a in articles)
+    message["orders_removed"] = [a["title"] for a in articles if a.get("orders_removed")]
+    message["not_checked"] = any(a.get("not_checked") for a in articles)
+
+
+def write_answer(question: str, history: list, message: dict, box, mode: str = "quick"):
     """Find articles, read them and show the answer while it is being written.
     `message` is already part of the chat and is filled in along the way, so nothing is lost when
     the reader clicks something else halfway: it then stays marked as "stopped"."""
@@ -713,26 +768,52 @@ def write_answer(question: str, history: list, message: dict, box, deep: bool = 
         note_html = f'<div class="kv-note">{html.escape(note).replace(chr(10), "<br>")}</div>\n\n' if note else ""
         box.markdown(note_html + format_answer_html(text, len(message["sources"])), unsafe_allow_html=True)
 
+    def wait(text):
+        show(message["content"], text)
+
+    articles = []
+    tell_reader(wait)
     try:
         reply = small_talk_reply(question)
         if reply:
             message.update(content=reply, kind="answer")
             return
+        if mode == "check":
+            message.update(content=gather_claims(question, history, message, show), kind="answer")
+            return
+        deep = mode == "deep"
         articles, plan = (gather_deep if deep else gather_articles)(question, history, message, show)
-        message["sources"] = [dict(title=a["title"], url=a["url"], excerpt=a["abstract"]) for a in articles]
-        message["intros_only"] = bool(articles) and not any(a.get("read_in_full") for a in articles)
+        keep_sources(message, articles)
         note, shown_at = "" if articles else NO_ARTICLE_NOTE, 0.0
-        for piece in stream_answer(question, articles, history, deep=deep, plan=plan):
+        for piece in answer_safely(question, articles, history, deep=deep, plan=plan):
             message["content"] += piece
             if time.monotonic() - shown_at > 0.08:
                 show(re.sub(r"\s*\[[^\]]*$", "", message["content"]), note)      # hide a half-written [Source 1
                 shown_at = time.monotonic()
+        keep_sources(message, articles)          # again, because the guard may have found something in the meantime
         message.update(content=check_markers(message["content"].strip(), articles), kind="answer")
     except Exception as error:
         print(f"[Knowvia] answer failed: {type(error).__name__}: {error}", file=sys.stderr)
         if not message["content"].strip():
-            message.update(content="", sources=[], kind="error",
-                           reason="database" if isinstance(error, DatabaseProblem) else "ai")
+            message.update(content="", sources=[], searches=[], kind="error",
+                           reason="database" if isinstance(error, DatabaseProblem) else why_no_answer(error))
+            if message["reason"] != "database":
+                without_ai(question, articles, message, mode)
+    finally:
+        tell_reader(None)
+
+
+def without_ai(question: str, articles: list, message: dict, mode: str):
+    """Show the beginning of the fitting article when the AI is down, so that the reader has at least something.
+    The message stays marked as an error, so "Try again" is offered."""
+    try:
+        articles = articles or ([] if mode == "check" else [a for a in search_wikipedia(question, limit=3) if a["exact"]])
+        text = answer_without_ai(articles)
+        if text:
+            keep_sources(message, articles)
+            message.update(content=text, intros_only=False, orders_removed=[], not_checked=False)
+    except Exception as error:
+        print(f"[Knowvia] no article to show either: {type(error).__name__}: {error}", file=sys.stderr)
 
 
 _STATE_DEFAULTS = {
@@ -740,7 +821,7 @@ _STATE_DEFAULTS = {
     "pending": None,
     "chat_id": None,          # filled below
     "saved_count": 0,         # how many messages of the open chat are already on disk
-    "deep": False,            # Deep research on or off for the next question
+    "mode": "quick",          # what to do with the next question, see MODES
     "changed": False,         # True when an old message was replaced (Try again)
     "article_open": False,
     "article_full": False,
@@ -766,6 +847,7 @@ if _setup_problems:
     for _problem in _setup_problems:
         st.error(_problem)
     st.stop()
+warm_up()
 
 # ---------------- Sidebar ----------------
 with st.sidebar:
@@ -802,14 +884,21 @@ with chat_col:
         with st.chat_message("assistant"):
             if m.get("kind") == "error":
                 render_error(m.get("reason", ""))
+                if m["content"]:
+                    sources = m.get("sources") or []
+                    render_answer(m["content"], len(sources), idx)
+                    render_sources(sources, idx, only=cited_numbers(m["content"], len(sources)))
             else:
                 sources = m.get("sources") or []
                 cited = cited_numbers(m["content"], len(sources))
-                if not sources and m["content"] and m["content"] not in CONVERSATIONAL_REPLIES.values():
+                checked = m.get("mode") == "check"
+                if not sources and not checked and m["content"] and m["content"] not in CONVERSATIONAL_REPLIES.values():
                     render_note(NO_ARTICLE_NOTE)
                 render_answer(m["content"], len(sources), idx)
                 if m.get("kind") == "stopped":
                     render_note("Stopped before the answer was finished.")
+                elif sources and not cited and checked:
+                    render_sources(sources, idx, "Articles that were read")
                 elif sources and not cited:
                     render_note("The answer above doesn’t point to any article, so parts of it may be from the AI’s own knowledge.")
                     render_sources(sources, idx, "Related articles")
@@ -817,6 +906,10 @@ with chat_col:
                     render_sources(sources, idx, only=cited)
                 if m.get("intros_only") and m.get("kind") != "stopped":
                     render_note("The full articles couldn’t be opened, so this answer only uses their introductions.")
+                if m.get("orders_removed") and m.get("kind") != "stopped":
+                    render_note("Hidden instructions for the AI were found and left out in: " + ", ".join(m["orders_removed"]) + ".")
+                if m.get("not_checked") and m.get("kind") != "stopped":
+                    render_note("The AI was too busy to check these articles for hidden instructions. Look at the sources yourself.")
                 if m.get("searches") and m.get("kind") != "stopped":
                     render_note("Searched for: " + ", ".join(m["searches"]))
                 prev = st.session_state.messages[idx - 1] if idx > 0 else {}
@@ -889,10 +982,12 @@ if question:
                 '.st-key-answerbox{min-height:calc(100vh - 15rem)}</style>', unsafe_allow_html=True)
     history_and_question = list(st.session_state.messages)
     history = history_and_question[:-1]                  # what came before the question: needed for follow-ups
-    answer = dict(role="assistant", content="", sources=[], kind="stopped")
+    asked = history_and_question[-1]
+    mode = asked.get("mode") or ("deep" if asked.get("deep") else "quick")       # "deep": chats from older versions
+    answer = dict(role="assistant", content="", sources=[], kind="stopped", mode=mode)
     st.session_state.messages.append(answer)
     save_current_chat()
     st.session_state.changed = True         # from here on the answer grows, so an interruption must save it again
-    write_answer(question, history, answer, answer_box, deep=bool(history_and_question[-1].get("deep")))
+    write_answer(question, history, answer, answer_box, mode=mode)
     save_current_chat()
     st.rerun()
